@@ -88,7 +88,7 @@ echo "== 6. Splice back into system.vdi =="
 #   ... (use your VDI parser / 7z listing to get the partition-1 offset)
 #   PY
 #   )
-#   dd if="$WORK/0.img.new" of="$SRC_VDI" bs=1M seek=$((OFFSET/1024/1024)) conv=notrunc
+# dd if="$WORK/0.img.new" of="$SRC_VDI" bs=1M seek=$((OFFSET/1024/1024)) conv=notrunc
 # -- or the 7z archive route --
 # cd "$WORK" && 7z u "$SRC_VDI" "0.img"
 
