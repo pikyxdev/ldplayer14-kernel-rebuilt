@@ -1,0 +1,121 @@
+================================================================================
+REQUEST FOR COMPLETE CORRESPONDING SOURCE CODE UNDER THE GNU GPL, VERSION 2
+GNU GPL v2 第3条项下的完整对应源代码之请求
+================================================================================
+
+To:      Shanghai Changzhi Network Technology Co., Ltd. (上海畅指网络科技有限公司)
+         (developer of LDPlayer / 雷电模拟器)
+Attn:    Legal / Compliance Department
+Address: Room 1211, Building 1, No. 655 Yinxiang Road, Jiading District, Shanghai
+         上海市嘉定区银翔路655号1幢12层1211室
+Tel:     020-87578889
+Email:   ldmnqprivacy@changzhi.top
+         (via https://www.ldmnq.com and https://help.ldmnq.com support channels)
+
+Date:    2026-12-01
+
+--------------------------------------------------------------------------------
+1. PRODUCT AND FIRMWARE IDENTIFICATION
+--------------------------------------------------------------------------------
+Product:        LDPlayer 9 (雷电模拟器9) / LDPlayer 14 (雷电模拟器14), Android Emulator
+Distribution:   LDPlayer Windows installer, as distributed via https://www.ldmnq.com
+                and https://www.ldplayer.net
+
+Firmware components concerned (verified on the LDPlayer 14 instance shipped in
+November 2026, instance directory vms/leidian20):
+
+  (a) Linux kernel image ("kernel" on the boot partition of system.vdi)
+      - Banner: "Linux version 5.15.178+ (nobody@android-build)
+                 (Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c)
+                 clang version 17.0.2, LLD 17.0.2)
+                 #1 SMP PREEMPT Mon Nov 9 14:34:21 CST 2026"
+      - Contains an in-tree, modified copy of KernelSU (upstream v3.3.1,
+        version string "32680-5") at drivers/kernelsu/
+      - Contains vendor-specific code including an in-kernel "kcfg" subsystem
+        (kcfg_init and related functions), "ld_*" helpers (ld_skip_file,
+        ld_current_android_cmdline_cache, ld_try_to_free_pages, etc.), and a
+        package whitelist (com.ldmnq.launcher, com.android.flysilkworm)
+
+  (b) Userspace components distributed inside the Android guest images,
+      including but not limited to: /system/bin/ldinit and the KernelSU
+      userspace binaries placed under /data/adb/ (e.g. ksud).
+
+--------------------------------------------------------------------------------
+2. LEGAL BASIS
+--------------------------------------------------------------------------------
+
+The Linux kernel is licensed under the GNU General Public License, version 2
+(GPL-2.0). The KernelSU kernel-side code is likewise licensed under GPL-2.0
+(kernel/LICENSE in the upstream KernelSU repository, MODULE_LICENSE("GPL")).
+
+LDPlayer's Android system images are distributed to the public (including
+outside China, via ldplayer.net). The GPL-2.0 applies to LDPlayer as a
+distributor of these firmware images. Under GPL-2.0 Section 3, you must either
+(a) accompany the product with the complete corresponding machine-readable
+source code, or (b) provide a written offer, valid for at least three years, to
+give any third party the complete corresponding source code for no more than
+the cost of distribution.
+
+To date, no source offer or written offer has been identified alongside the
+product distribution.
+
+--------------------------------------------------------------------------------
+3. SOURCE CODE REQUESTED (对应源代码请求)
+--------------------------------------------------------------------------------
+
+We hereby request the COMPLETE CORRESPONDING SOURCE CODE for the exact kernel
+and components identified above, including:
+
+  1. The complete Linux kernel source tree for the "5.15.178+" kernel shipped
+     in LDPlayer 14 (leidian20 instance images), including:
+     - drivers/kernelsu/ in full (the vendored, modified KernelSU v3.3.1 fork,
+       banner version "32680-5"), including its Kbuild/Kconfig integration;
+     - all vendor hooks: the kcfg subsystem (kcfg_init, kcfg_free_bin,
+       set_kcfg_switch, kcfg_get*Info, kcfg_check_pkg), the ld_* family
+       (ld_skip_file, ld_get_android_app_uid, ld_current_android_uid,
+       ld_current_android_cmdline_cache, ld_update_android_cmdline_cache,
+       ld_skip_free_cache, ld_get_cache_limit, ld_try_to_free_pages,
+       ld_try_to_free_mem_cgroup_pages, ld_async_reclaim, ld_reclaim_worker),
+       g_whitelist and related data;
+     - the scripts and configuration used to control compilation
+       (the exact .config / defconfig fragments used for the x86_64 build);
+     - any build scripts, patch series, and the toolchain versions used
+       (Android Clang 17.0.2, 10087095-based, as identified in the banner).
+
+  2. The build scripts and any patch series applied against upstream
+     components used to produce the guest Android images that contain
+     GPL-licensed components.
+
+  3. A statement of the license terms under which each of the above is offered,
+     and written confirmation of the means by which the source will be provided
+     (download URL, Git repository, or physical/electronic media).
+
+中文要点：
+  根据 GNU GPL 第2版第3条（GPL-2.0 §3），贵司作为预装并公开发行含 Linux 内核
+  （GPL-2.0 许可）及 KernelSU 内核侧代码（GPL-2.0 许可）的雷电模拟器安卓镜像的
+  分发者，应随产品提供完整的对应机器可读源代码，或提供有效期不少于三年的书面
+  书面要约。现请求提供：LDPlayer 14（leidian20 实例）所搭载 "5.15.178+" 内核的
+  完整源代码树（含 drivers/kernelsu/（KernelSU v3.3.1 修改版 fork）、kcfg 子系统、
+  ld_* 系列钩子、g_whitelist 等）、编译所用的 .config/defconfig、构建脚本与补丁
+  系列，以及所用工具链版本（Android Clang 17.0.2）。请以书面形式确认源代码的
+  提供方式（下载链接 / Git 仓库 / 载体）及许可条款。
+
+--------------------------------------------------------------------------------
+4. NOTES
+--------------------------------------------------------------------------------
+
+  - Under GPL-2.0 Section 3, source must be provided on a medium customarily
+    used for software interchange; a public Git repository or archive download
+    is the customary and preferred form.
+  - This request is made in good faith, in the interest of license compliance
+    and the software freedom of all users of your product. We are happy to
+    coordinate the logistics of source delivery.
+  - Please acknowledge receipt of this request and indicate the expected
+    timeline for compliance (the GPL-2.0 expects prompt action).
+
+Sincerely,
+_____________________________________
+Name:            (请填写您的姓名)
+Affiliation:     (请填写您的单位/身份)
+Contact:         (请填写联系方式 - email)
+Date:            2026-12-01

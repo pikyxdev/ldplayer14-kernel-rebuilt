@@ -1,0 +1,343 @@
+[
+ {
+  "addr": "0xffffffff8109c180",
+  "name": "ld_get_android_app_uid",
+  "size": 64,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff8109c1c0",
+  "name": "ld_current_android_uid",
+  "size": 64,
+  "callers": [
+   "0xffffffff81065478 kernel_clone+0x188",
+   "0xffffffff81075287 ptrace_traceme+0x17",
+   "0xffffffff811ea471 ld_current_android_cmdline_cache+0x11",
+   "0xffffffff811ea6e8 ld_update_android_cmdline_cache+0x18",
+   "0xffffffff81253821 ld_skip_file+0x21"
+  ],
+  "n_callers": 5
+ },
+ {
+  "addr": "0xffffffff811db3c0",
+  "name": "ld_try_to_free_pages",
+  "size": 560,
+  "callers": [
+   "0xffffffff811eb064 ld_reclaim_worker+0xd4"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811dce60",
+  "name": "ld_try_to_free_mem_cgroup_pages",
+  "size": 560,
+  "callers": [
+   "0xffffffff811eb021 ld_reclaim_worker+0x91"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811ea460",
+  "name": "ld_current_android_cmdline_cache",
+  "size": 624,
+  "callers": [
+   "0xffffffff8107532c ptrace_traceme+0xbc",
+   "0xffffffff811eae16 ld_skip_free_cache+0x86",
+   "0xffffffff8123d9e8 do_sys_openat2+0x98",
+   "0xffffffff8123da69 do_sys_openat2+0x119",
+   "0xffffffff8123e332 do_faccessat+0x162",
+   "0xffffffff8123e575 do_faccessat+0x3a5",
+   "0xffffffff8123e63d do_faccessat+0x46d",
+   "0xffffffff8123fd4c ksys_read+0x22c",
+   "0xffffffff8123ff9f ksys_read+0x47f",
+   "0xffffffff812403f6 ksys_write+0x266",
+   "0xffffffff81247010 vfs_statx.llvm.4508818771643861966+0xc0",
+   "0xffffffff8124710a vfs_statx.llvm.4508818771643861966+0x1ba",
+   "0xffffffff812471e3 vfs_statx.llvm.4508818771643861966+0x293",
+   "0xffffffff81253a38 ld_skip_file+0x238",
+   "0xffffffff81253ba5 ld_skip_file+0x3a5",
+   "0xffffffff81253c9f ld_skip_file+0x49f",
+   "0xffffffff81281fbd user_statfs+0xcd",
+   "0xffffffff81282161 user_statfs+0x271",
+   "0xffffffff812c2cda show_map_vma+0xfa"
+  ],
+  "n_callers": 19
+ },
+ {
+  "addr": "0xffffffff811ea6d0",
+  "name": "ld_update_android_cmdline_cache",
+  "size": 704,
+  "callers": [
+   "0xffffffff81251514 do_unlinkat+0x3d4"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811ead90",
+  "name": "ld_skip_free_cache",
+  "size": 224,
+  "callers": [
+   "0xffffffff8121a679 prepare_alloc_pages+0x99"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811eae70",
+  "name": "ld_get_cache_limit",
+  "size": 48,
+  "callers": [
+   "0xffffffff8121a66f prepare_alloc_pages+0x8f"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811eaea0",
+  "name": "ld_current_file_cache_pages",
+  "size": 48,
+  "callers": [
+   "0xffffffff8121a667 prepare_alloc_pages+0x87"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff811eaed0",
+  "name": "ld_async_reclaim",
+  "size": 192,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff811eaf90",
+  "name": "ld_reclaim_worker",
+  "size": 272,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff81253800",
+  "name": "ld_skip_file",
+  "size": 1328,
+  "callers": [
+   "0xffffffff8124dc94 path_lookupat+0x124",
+   "0xffffffff8124fb0b path_openat+0xafb",
+   "0xffffffff81255944 path_parentat+0x74"
+  ],
+  "n_callers": 3
+ },
+ {
+  "addr": "0xffffffff812868c0",
+  "name": "kcfg_init",
+  "size": 6048,
+  "callers": [
+   "0xffffffff812402f1 ksys_write+0x161"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288060",
+  "name": "kcfg_free_bin",
+  "size": 480,
+  "callers": [
+   "0xffffffff8128801b kcfg_init+0x175b"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288240",
+  "name": "set_kcfg_switch",
+  "size": 16,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff81288250",
+  "name": "kcfg_getPkgInfo",
+  "size": 48,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff81288280",
+  "name": "kcfg_getNameInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff812539d5 ld_skip_file+0x1d5"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff812882e0",
+  "name": "kcfg_getPathInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff81253b45 ld_skip_file+0x345"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288340",
+  "name": "kcfg_getSpecInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff81253c3c ld_skip_file+0x43c"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff812883a0",
+  "name": "kcfg_getElfInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff8123fc4f ksys_read+0x12f"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288400",
+  "name": "kcfg_getWtrInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff812403c6 ksys_write+0x236"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288460",
+  "name": "kcfg_getRdrInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff8123fedd ksys_read+0x3bd"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff812884c0",
+  "name": "kcfg_getMapsInfo",
+  "size": 96,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff81288520",
+  "name": "kcfg_getHMapsInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff812c2c79 show_map_vma+0x99"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288580",
+  "name": "kcfg_getStatInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff812470f3 vfs_statx.llvm.4508818771643861966+0x1a3"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff812885e0",
+  "name": "kcfg_getHOpenInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff8123da4f do_sys_openat2+0xff"
+  ],
+  "n_callers": 1
+ },
+ {
+  "addr": "0xffffffff81288640",
+  "name": "kcfg_getFstatatInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff81246ff9 vfs_statx.llvm.4508818771643861966+0xa9",
+   "0xffffffff812471c9 vfs_statx.llvm.4508818771643861966+0x279"
+  ],
+  "n_callers": 2
+ },
+ {
+  "addr": "0xffffffff812886a0",
+  "name": "kcfg_getStatfsInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff81281f57 user_statfs+0x67",
+   "0xffffffff812820ff user_statfs+0x20f"
+  ],
+  "n_callers": 2
+ },
+ {
+  "addr": "0xffffffff81288700",
+  "name": "kcfg_getFaccessatInfo",
+  "size": 96,
+  "callers": [
+   "0xffffffff8123e315 do_faccessat+0x145",
+   "0xffffffff8123e620 do_faccessat+0x450"
+  ],
+  "n_callers": 2
+ },
+ {
+  "addr": "0xffffffff81288760",
+  "name": "kcfg_check_pkg",
+  "size": 128,
+  "callers": [
+   "0xffffffff8123da7b do_sys_openat2+0x12b",
+   "0xffffffff8123e342 do_faccessat+0x172",
+   "0xffffffff8123e64c do_faccessat+0x47c",
+   "0xffffffff8123fd62 ksys_read+0x242",
+   "0xffffffff8123ffb8 ksys_read+0x498",
+   "0xffffffff81240408 ksys_write+0x278",
+   "0xffffffff81247022 vfs_statx.llvm.4508818771643861966+0xd2",
+   "0xffffffff81247143 vfs_statx.llvm.4508818771643861966+0x1f3",
+   "0xffffffff812471f2 vfs_statx.llvm.4508818771643861966+0x2a2",
+   "0xffffffff81253abb ld_skip_file+0x2bb",
+   "0xffffffff81253c18 ld_skip_file+0x418",
+   "0xffffffff81253cae ld_skip_file+0x4ae",
+   "0xffffffff81281fcd user_statfs+0xdd",
+   "0xffffffff81282171 user_statfs+0x281",
+   "0xffffffff812c2cf0 show_map_vma+0x110"
+  ],
+  "n_callers": 15
+ },
+ {
+  "addr": "0xffffffff82067920",
+  "name": "ld_get_cache_limit.cache_limits",
+  "size": 96,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff823404e0",
+  "name": "g_whitelist",
+  "size": 72,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff82344988",
+  "name": "g_dec_key",
+  "size": 8,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff8293bc78",
+  "name": "ld_reclaim_ctx",
+  "size": 72,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff8293e70c",
+  "name": "kcfg_lock",
+  "size": 4,
+  "callers": [],
+  "n_callers": 0
+ },
+ {
+  "addr": "0xffffffff8293ef50",
+  "name": "ld_close_rootype.res",
+  "size": 4,
+  "callers": [],
+  "n_callers": 0
+ }
+]
