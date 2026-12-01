@@ -21,7 +21,7 @@ Every claim in the docs was re-derived from the shipped bytes, and every artifac
 
 The two deviations are exactly why this is a **functional, symbol- and protocol-faithful** rebuild — not a bit-faithful one. Bit fidelity requires LDPlayer's own tree; the only path there is the GPL source request (see `docs/09-gpl-request.md`).
 
-## The three rebuilt kernels (artifacts, not in this repo — too large for git)
+## The three rebuilt kernels (artifacts — shipped in the release archive)
 
 | Artifact | Size (bytes) | SHA-256 |
 |---|---|---|
@@ -32,12 +32,14 @@ The two deviations are exactly why this is a **functional, symbol- and protocol-
 
 Each has a matching `.config.gz` produced by the build (hashes in `configs/`).
 
+All six artifact files (three `bzImage` + three `.config.gz`), the canonical SHA-256-verified copies of both patches, the compiled PDF dossier and the GPL request letter ship in the release archive **`ldplayer14-kernel-rebuilt_full-archive_2026-12-01.zip`** (33,000,213 bytes, SHA-256 `c474fa4676841f0228c4c2b10c0a10cc0731c30d626205633a6fb2e9c8cdefae`); every file in it is listed with size + SHA-256 in its `MANIFEST.txt`. See [patches/README.md](patches/README.md) for the in-repo patch byte-exactness status and how to restore the canonical patch bytes.
+
 ## Repository layout
 
 ```
 ├── docs/            the verified RE dossier (10 chapters)
 ├── ld-port/         the reconstructed LDPlayer kernel additions (C sources)
-├── patches/         ld-kcfg hook patch (round-trip verified) + SuSFS v3.3.1 glue patch
+├── patches/         the ld-kcfg hook patch + provenance notes (SuSFS glue: release archive)
 ├── scripts/         the full pipeline: extraction, binary RE, build, ports, repack
 ├── data/            recovered symbol tables and the ld-delta inventory
 ├── configs/         the deliberate .config delta + reproduction recipe
@@ -56,7 +58,8 @@ Each has a matching `.config.gz` produced by the build (hashes in `configs/`).
 
 # 2. Apply SuSFS (base patch from susfs4ksu, branch gki-android14-5.15)
 patch -p1 < 50_add_susfs_in_gki-android14-5.15.patch    # applies cleanly to ACK 5.15.226
-patch -p1 < patches/10_enable_susfs_for_ksu-v3.3.1.patch # our refined glue (781 lines, 17 files)
+patch -p1 < 10_enable_susfs_for_ksu-v3.3.1.patch         # our refined glue (781 lines, 17 files;
+                                                          # release-archive copy if not restored in-repo)
 
 # 3. Apply the LDPlayer kcfg/ld_* delta (the fingerprint-parity port)
 patch -p1 < patches/ld-kcfg-hooks-for-ack-5.15.patch    # 2,203 lines, 36 hunks, 17 files
