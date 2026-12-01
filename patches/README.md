@@ -1,9 +1,25 @@
 # patches — the two verified patch sets
 
-| Patch | Stats | What it does |
-|---|---|---|
-| [`ld-kcfg-hooks-for-ack-5.15.patch`](ld-kcfg-hooks-for-ack-5.15.patch) | 2,203 lines, 36 hunks, 17 files | Adds the reconstructed LDPlayer kcfg/ld_* delta (the 4 sources in [`ld-port/`](../ld-port/)) into the ACK android14-5.15 tree and wires all 13 hook call sites |
-| [`10_enable_susfs_for_ksu-v3.3.1.patch`](10_enable_susfs_for_ksu-v3.3.1.patch) | 781 lines, 32 hunks, 17 files | The refined SuSFS glue ported onto vanilla KernelSU v3.3.1's own layout (see [docs/07](../docs/07-susfs-port.md)) |
+| Patch | Stats | In repo? | What it does |
+|---|---|---|---|
+| [`ld-kcfg-hooks-for-ack-5.15.patch`](ld-kcfg-hooks-for-ack-5.15.patch) | 2,203 lines, 36 hunks, 17 files | yes — minor transcription drift, see status below | Adds the reconstructed LDPlayer kcfg/ld_* delta (the 4 sources in [`ld-port/`](../ld-port/)) into the ACK android14-5.15 tree and wires all 13 hook call sites |
+| `10_enable_susfs_for_ksu-v3.3.1.patch` | 781 lines, 32 hunks, 17 files | archive-only (see status below) | The refined SuSFS glue ported onto vanilla KernelSU v3.3.1's own layout (see [docs/07](../docs/07-susfs-port.md)) |
+
+## In-repo byte-exactness status (2026-12-01)
+
+Both patch files were originally committed by an automated transcription push. A byte-level audit (git blob comparison against the canonical, round-trip-verified local artifacts) found:
+
+- **`ld-kcfg-hooks-for-ack-5.15.patch`** — the in-repo copy is 75,948 bytes, the same size as the canonical artifact, with a small same-width transcription drift; it applies cleanly and reproduces the build-verified tree under the whitespace-insensitive methodology below.
+- **`10_enable_susfs_for_ksu-v3.3.1.patch`** — the in-repo copy had drifted at several sites (tab-marked unified-diff lines are where automated transcription proved byte-unreliable, across repeated attempts); the corrupted copy was **removed** from the tree.
+
+The **canonical copies of both patches ship in the release archive** `ldplayer14-kernel-rebuilt_full-archive_2026-12-01.zip` (33,000,213 bytes, SHA-256 `c474fa4676841f0228c4c2b10c0a10cc0731c30d626205633a6fb2e9c8cdefae`) together with the three rebuilt kernels, their `.config.gz`, the PDF dossier and the GPL request letter; every archive file is SHA-256-verified in the archive's `MANIFEST.txt`.
+
+To restore the canonical bytes into this repository, use the **GitHub web upload** (Add file → Upload files — the web path preserves bytes exactly; the automated API pushes did not):
+
+```
+10_enable_susfs_for_ksu-v3.3.1.patch   26,442 bytes   SHA-256 ea2fcdf8572aa32ad639c1576a7e895bae93c68c63e239d9a3bc6a68f59f9d3e
+ld-kcfg-hooks-for-ack-5.15.patch      75,948 bytes   SHA-256 01fbf61e2422570093f5e3d905bcbcfef2c80c87e0f794a775be16899160a3e4
+```
 
 ## Application order
 
@@ -15,7 +31,8 @@
 patch -p1 < 50_add_susfs_in_gki-android14-5.15.patch     # applies 100% cleanly to 5.15.226-ACK
 cp kernel_patches/fs/susfs.c fs/
 cp kernel_patches/include/linux/susfs.h kernel_patches/include/linux/susfs_def.h include/linux/
-patch -p1 < patches/10_enable_susfs_for_ksu-v3.3.1.patch  # our refined glue
+patch -p1 < 10_enable_susfs_for_ksu-v3.3.1.patch         # our refined glue (from the release
+                                                          # archive if not restored in-repo yet)
 # 3. the LDPlayer delta:
 patch -p1 < patches/ld-kcfg-hooks-for-ack-5.15.patch
 # 4. configure + build: see configs/README.md
