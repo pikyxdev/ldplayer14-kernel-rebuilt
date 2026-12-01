@@ -17,6 +17,7 @@ Date:    2026-12-01
 --------------------------------------------------------------------------------
 1. PRODUCT AND FIRMWARE IDENTIFICATION
 --------------------------------------------------------------------------------
+
 Product:        LDPlayer 9 (雷电模拟器9) / LDPlayer 14 (雷电模拟器14), Android Emulator
 Distribution:   LDPlayer Windows installer, as distributed via https://www.ldmnq.com
                 and https://www.ldplayer.net
