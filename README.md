@@ -30,7 +30,7 @@ The two deviations are exactly why this is a **functional, symbol- and protocol-
 | `kernel_rebuilt_ksu_32680-5_susfs.bzImage` (+ SuSFS) | 11,053,184 | `d53f22fc29f71041f4e7aa7ff988b8fe62c0cf0ff5a156df7bd1971a02c08dd6` |
 | `kernel_rebuilt_ksu_32680-5_lddelta.bzImage` (+ kcfg/ld_* delta) | 11,110,848 | `8307a64db44d40523713eccba6d4e822c04c51df90713af4ab978aa595b9ce87` |
 
-Each has a matching `.config.gz` produced by the build.
+Each has a matching `.config.gz` produced by the build (hashes in `configs/`).
 
 ## Repository layout
 
@@ -59,7 +59,9 @@ patch -p1 < 50_add_susfs_in_gki-android14-5.15.patch    # applies cleanly to ACK
 patch -p1 < patches/10_enable_susfs_for_ksu-v3.3.1.patch # our refined glue (781 lines, 17 files)
 
 # 3. Apply the LDPlayer kcfg/ld_* delta (the fingerprint-parity port)
-patch -p1 < patches/ld-kcfg-hooks-for-ack-5.15.patch    # 2,174 lines, 35 hunks, 17 files
+patch -p1 < patches/ld-kcfg-hooks-for-ack-5.15.patch    # 2,203 lines, 36 hunks, 17 files
+                                                          # (regenerated + round-trip verified by
+                                                          #  scripts/build/gen_ld_hooks_patch.sh)
 
 # 4. Configure + build
 make ARCH=x86_64 x86_64_defconfig
@@ -81,7 +83,7 @@ nm vmlinux | grep -E ' (ld_|kcfg_)'            # the ld/kcfg delta block
 
 ## Verification methodology
 
-- **Patch round-trip (re-run at publication time):** a fresh extraction of the ACK tarball + `50_add_susfs` + `patches/ld-kcfg-hooks-for-ack-5.15.patch` reproduces the tree that built the `_lddelta` kernel with **zero semantic differences** (`diff -w` = empty on 16/17 files; the 17th is a dead duplicate `obj` line dropped on purpose — see `patches/README.md`).
+- **Patch round-trip (re-run at publication time):** a fresh extraction of the ACK tarball + `50_add_susfs` + `patches/ld-kcfg-hooks-for-ack-5.15.patch` reproduces the tree that built the `_lddelta` kernel with **zero semantic differences** (`diff -w` = empty on 16/17 files; the 17th is a dead duplicate obj line dropped on purpose — see `patches/README.md`). The ld-kcfg patch was regenerated from the build tree by `scripts/build/gen_ld_hooks_patch.sh` (which re-runs this verification as part of generation); its stats are 2,203 lines / 36 hunks / 17 files.
 - **Banner check:** the embedded vmlinux was extracted from the built bzImage and its KSU banner compared to the shipped one — byte-identical.
 - **Magic-string check:** every kcfg magic string was counted in the built payload (`kcfg_bin_231127`, `@^%$#*()`, `/mnt/expand/data/%u/%s`, `jkchessiostrue/false`, `kcfg_on/off`, `com.tencent.letsgo`, `com.gamehi.suddenAttack`, all whitelisted package names, `mm/ld_mmworker`, `/system/lib64/arm64/nb/libc.so`) — each present exactly once (the two `kcfg_on/off` strcmp keys appear twice).
 - **Hash check:** every artifact size + SHA-256 in the docs was recomputed from disk.
