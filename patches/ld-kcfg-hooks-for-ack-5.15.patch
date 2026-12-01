@@ -1,0 +1,2203 @@
+diff --git a/fs/ld_kcfg.c b/fs/ld_kcfg.c
+new file mode 100644
+--- /dev/null
++++ b/fs/ld_kcfg.c
+@@ -0,0 +1,659 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * fs/ld_kcfg.c — LDPlayer in-kernel "kcfg" subsystem (reconstructed).
++ *
++ * Function-level reconstruction of the LDPlayer 14 kernel addition
++ * (shipped addresses 0xffffffff812868c0-0xffffffff812887e0, plus the
++ * data objects g_dec_key / g_kcfg_switch / g_kcfg_jkchess_ios_switch
++ * and the registry pointer at BSS 0xffffffff82941030).  The blob
++ * arrives via a full write() to any path ending in "/kcfg_bin_231127"
++ * (see the ksys_write hook in fs/read_write.c):
++ *
++ *   blob header:
++ *     u32 header_crc   CRC32 (poly 0xEDB88320, init 0xFFFFFFFF,
++ *                      final xor) over blob[4 .. len)
++ *     u32 version      must equal KCFG_VERSION (231127)
++ *     u32 off, count   pairs for the 14 phases, in registry order:
++ *                      pkg, name, path, spec, elf, wtr, rdr, maps,
++ *                      hmaps, stat, hopen, fstatat, statfs, faccessat
++ *
++ *   phase entry formats:
++ *     pkg:  { u32 id; u32 name_len; name[name_len] (XOR); u8 pad }
++ *     name/path/spec:
++ *           { u32 len; key[len] (XOR); u8 pad; s8 flag; u32 n_ids;
++ *             int pkg_ids[m] }
++ *     elf:  { u32 n_triggers; int triggers[n]; u32 n_pkgs;
++ *             int pkg_ids[m] }
++ *     wtr / maps / hmaps / stat / hopen / fstatat / statfs /
++ *     faccessat:
++ *           { u32 len; key[len] (XOR); u8 pad; u32 n_ids; int ids[n] }
++ *     rdr:  { u32 path_len; path[path_len] (XOR); u8 pad;
++ *             u32 sig_len; sig[sig_len];
++ *             u32 repl_len; repl[repl_len];
++ *             u32 n_ids; int ids[n] }
++ *
++ * Encryption: byte-wise XOR with g_dec_key[i & 7]; g_dec_key is the
++ * 8-byte ASCII string "@^%$#*()" (recovered from the shipped .data).
++ * All rule-node strings point into the retained blob buffer, which is
++ * why kcfg_init keeps it (kfree only on the error path).
++ */
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/ld_kcfg.h>
++
++static char g_dec_key[8] = { '@', '^', '%', '$', '#', '*', '(', ')' };
++
++bool g_kcfg_switch = true;
++bool g_kcfg_jkchess_ios_switch = true;
++
++static struct kcfg_reg *g_kcfg;
++
++static void kcfg_decrypt(char *data, u32 len)
++{
++        u32 i;
++
++        for (i = 0; i < len; i++)
++                data[i] ^= g_dec_key[i & 7];
++}
++
++/* bitwise CRC32, poly 0xEDB88320, init 0xFFFFFFFF, final complement */
++static u32 kcfg_crc32(const char *data, u32 len)
++{
++        u32 crc = 0xFFFFFFFF;
++        u32 i;
++
++        for (i = 0; i < len; i++) {
++                u32 b = data[i];
++                u32 bit;
++
++                for (bit = 0; bit < 8; bit++) {
++                        u32 msb = (b ^ crc) & 1;
++
++                        crc >>= 1;
++                        if (msb)
++                                crc ^= 0xEDB88320;
++                        b >>= 1;
++                }
++        }
++        return crc ^ 0xFFFFFFFF;
++}
++
++void set_kcfg_switch(bool on)
++{
++        g_kcfg_switch = on;
++}
++
++void kcfg_free_bin(struct kcfg_reg *reg)
++{
++        void *node;
++
++        if (!reg)
++                return;
++        while ((node = reg->pkg)) {
++                reg->pkg = ((struct PkgInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->name)) {
++                reg->name = ((struct NameInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->path)) {
++                reg->path = ((struct NameInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->spec)) {
++                reg->spec = ((struct NameInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->elf)) {
++                reg->elf = ((struct ElfInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->wtr)) {
++                reg->wtr = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->rdr)) {
++                reg->rdr = ((struct RdrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->maps)) {
++                reg->maps = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->hmaps)) {
++                reg->hmaps = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->stat)) {
++                reg->stat = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->hopen)) {
++                reg->hopen = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->fstatat)) {
++                reg->fstatat = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->statfs)) {
++                reg->statfs = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++        while ((node = reg->faccessat)) {
++                reg->faccessat = ((struct WtrInfo *)node)->next;
++                kfree(node);
++        }
++}
++
++/*
++ * Standard "flag" phase parse (name/path/spec): one NameInfo list.
++ * { u32 len; key[len] (XOR); u8 pad; s8 flag; u32 n; int ids[n] }
++ */
++static struct NameInfo *kcfg_parse_flag_list(const char *buf, u32 *offp,
++                                             u32 count, const char *tname,
++                                             struct kcfg_reg *reg, int list)
++{
++        struct NameInfo *head = NULL, *tail = NULL;
++        u32 off = *offp;
++        int i;
++
++        for (i = 0; i < (int)count; i++) {
++                struct NameInfo *node = kmalloc(sizeof(*node), GFP_KERNEL);
++                u32 len, n;
++
++                if (!node) {
++                        printk("kcfg kmalloc %s failed!!\n", tname);
++                        return NULL;
++                }
++                len = *(u32 *)(buf + off);
++                node->len = len;
++                node->name = (char *)(buf + off + 4);
++                kcfg_decrypt(node->name, len);
++                node->flag = *(s8 *)(buf + off + 4 + len + 1);
++                n = *(u32 *)(buf + off + 4 + len + 2);
++                node->count = n;
++                node->ids = (int *)(buf + off + 4 + len + 6);
++                node->next = NULL;
++                if (tail)
++                        tail->next = node;
++                else
++                        head = node;
++                tail = node;
++                off += 4 + len + 1 + 1 + 4 + n * 4;     /* len + 10 + 4n */
++        }
++        *offp = off;
++        (void)list;
++        return head;
++}
++
++/*
++ * Standard "no-flag" phase parse (wtr/maps/hmaps/stat/hopen/fstatat/
++ * statfs/faccessat): one WtrInfo-shaped list.
++ * { u32 len; key[len] (XOR); u8 pad; u32 n; int ids[n] }
++ */
++static struct WtrInfo *kcfg_parse_noflag_list(const char *buf, u32 *offp,
++                                               u32 count, const char *tname,
++                                               struct kcfg_reg *reg, int list)
++{
++        struct WtrInfo *head = NULL, *tail = NULL;
++        u32 off = *offp;
++        int i;
++
++        for (i = 0; i < (int)count; i++) {
++                struct WtrInfo *node = kmalloc(sizeof(*node), GFP_KERNEL);
++                u32 len, n;
++
++                if (!node) {
++                        printk("kcfg kmalloc %s failed!!\n", tname);
++                        return NULL;
++                }
++                len = *(u32 *)(buf + off);
++                node->len = len;
++                node->name = (char *)(buf + off + 4);
++                kcfg_decrypt(node->name, len);
++                n = *(u32 *)(buf + off + 4 + len + 1);
++                node->count = n;
++                node->ids = (int *)(buf + off + 4 + len + 5);
++                node->next = NULL;
++                if (tail)
++                        tail->next = node;
++                else
++                        head = node;
++                tail = node;
++                off += 4 + len + 1 + 4 + n * 4;         /* len + 9 + 4n */
++        }
++        *offp = off;
++        (void)list;
++        return head;
++}
++
++void kcfg_init(const char *buf, int len)
++{
++        struct kcfg_reg *reg;
++        u32 crc;
++        int i;
++
++        if (len > 4)
++                crc = kcfg_crc32(buf + 4, len - 4);
++        else
++                crc = 0;
++        if (crc != *(u32 *)buf) {
++                printk("kcfg kcfg_init error: crc32 check failed, headerCrc:%u, fileCrc:%u\n",
++                       *(u32 *)buf, crc);
++                return;
++        }
++        if (*(u32 *)(buf + 4) != KCFG_VERSION) {
++                printk("kcfg kcfg_init error: version mismatch cfgVersion:%d KCFG_VERSION:%d\n",
++                       *(u32 *)(buf + 4), KCFG_VERSION);
++                return;
++        }
++
++        reg = kmalloc(sizeof(*reg), GFP_KERNEL);
++        if (!reg)
++                return;
++        memset(reg, 0, sizeof(*reg));
++
++        /* phase 1: pkg (by-app-id list) */
++        if (*(u32 *)(buf + 0x0c) > 0) {
++                struct PkgInfo *head = NULL, *tail = NULL;
++                u32 off = *(u32 *)(buf + 0x08);
++
++                for (i = 0; i < (int)*(u32 *)(buf + 0x0c); i++) {
++                        struct PkgInfo *node = kmalloc(sizeof(*node), GFP_KERNEL);
++                        u32 name_len;
++
++                        if (!node) {
++                                printk("kcfg kmalloc %s failed!!\n", "PkgInfo*");
++                                goto fail;
++                        }
++                        node->id = *(u32 *)(buf + off);
++                        name_len = *(u32 *)(buf + off + 4);
++                        node->len = name_len;
++                        node->name = (char *)(buf + off + 8);
++                        kcfg_decrypt(node->name, name_len);
++                        node->next = NULL;
++                        if (tail)
++                                tail->next = node;
++                        else
++                                head = node;
++                        tail = node;
++                        off += name_len + 9;    /* 4 + 4 + name_len + pad(1) */
++                }
++                reg->pkg = head;
++        }
++
++        /* phases 2-4: name / path / spec (NameInfo, with flag byte) */
++        {
++                u32 off;
++                struct NameInfo *head;
++
++                off = *(u32 *)(buf + 0x10);
++                head = kcfg_parse_flag_list(buf, &off, *(u32 *)(buf + 0x14),
++                                            "NameInfo*", reg, 0);
++                if (*(u32 *)(buf + 0x14) > 0 && !head)
++                        goto fail;
++                reg->name = head;
++
++                off = *(u32 *)(buf + 0x18);
++                head = kcfg_parse_flag_list(buf, &off, *(u32 *)(buf + 0x1c),
++                                            "PathInfo*", reg, 1);
++                if (*(u32 *)(buf + 0x1c) > 0 && !head)
++                        goto fail;
++                reg->path = head;
++
++                off = *(u32 *)(buf + 0x20);
++                head = kcfg_parse_flag_list(buf, &off, *(u32 *)(buf + 0x24),
++                                            "SpecInfo*", reg, 2);
++                if (*(u32 *)(buf + 0x24) > 0 && !head)
++                        goto fail;
++                reg->spec = head;
++        }
++
++        /* phase 5: elf (two int arrays, no key, no decrypt)
++         * { u32 n_triggers; int triggers[n]; u32 n_pkgs; int pkg_ids[m] }
++         */
++        if (*(u32 *)(buf + 0x2c) > 0) {
++                struct ElfInfo *head = NULL, *tail = NULL;
++                u32 off = *(u32 *)(buf + 0x28);
++
++                for (i = 0; i < (int)*(u32 *)(buf + 0x2c); i++) {
++                        struct ElfInfo *node = kmalloc(sizeof(*node), GFP_KERNEL);
++                        u32 n, m;
++
++                        if (!node) {
++                                printk("kcfg kmalloc %s failed!!\n", "ElfInfo*");
++                                goto fail;
++                        }
++                        n = *(u32 *)(buf + off);
++                        node->n_triggers = n;
++                        node->triggers = (int *)(buf + off + 4);
++                        m = *(u32 *)(buf + off + 4 + n * 4);
++                        node->n_pkgs = m;
++                        node->pkg_ids = (int *)(buf + off + 8 + n * 4);
++                        node->next = NULL;
++                        if (tail)
++                                tail->next = node;
++                        else
++                                head = node;
++                        tail = node;
++                        off += 8 + n * 4 + m * 4;
++                }
++                reg->elf = head;
++        }
++
++        /* phase 6: wtr (no-flag) */
++        {
++                struct WtrInfo *head;
++                u32 off = *(u32 *)(buf + 0x30);
++
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x34),
++                                              "WtrInfo*", reg, 5);
++                if (*(u32 *)(buf + 0x34) > 0 && !head)
++                        goto fail;
++                reg->wtr = head;
++        }
++
++        /* phase 7: rdr (content-replacement rules, 0x48 nodes) */
++        if (*(u32 *)(buf + 0x3c) > 0) {
++                struct RdrInfo *head = NULL, *tail = NULL;
++                u32 off = *(u32 *)(buf + 0x38);
++
++                for (i = 0; i < (int)*(u32 *)(buf + 0x3c); i++) {
++                        struct RdrInfo *node = kmalloc(sizeof(*node), GFP_KERNEL);
++                        u32 path_len, sig_len, repl_len, n;
++
++                        if (!node) {
++                                printk("kcfg kmalloc %s failed!!\n", "RdrInfo*");
++                                goto fail;
++                        }
++                        path_len = *(u32 *)(buf + off);
++                        node->path_len = path_len;
++                        node->path = (char *)(buf + off + 4);
++                        kcfg_decrypt(node->path, path_len);
++                        sig_len = *(u32 *)(buf + off + 5 + path_len);
++                        node->sig_len = sig_len;
++                        node->sig = (char *)(buf + off + 9 + path_len);
++                        repl_len = *(u32 *)(buf + off + 9 + path_len + sig_len);
++                        node->repl_len = repl_len;
++                        node->repl = (char *)(buf + off + 13 + path_len + sig_len);
++                        n = *(u32 *)(buf + off + 13 + path_len + sig_len + repl_len);
++                        node->n_pkgs = n;
++                        node->pkg_ids = (int *)(buf + off + 17 + path_len + sig_len + repl_len);
++                        node->next = NULL;
++                        if (tail)
++                                tail->next = node;
++                        else
++                                head = node;
++                        tail = node;
++                        off += 17 + path_len + sig_len + repl_len + n * 4;
++                }
++                reg->rdr = head;
++        }
++
++        /* phases 8-14: maps / hmaps / stat / hopen / fstatat / statfs /
++         * faccessat (no-flag shape, distinct type names in the original) */
++        {
++                struct WtrInfo *head;
++                u32 off;
++
++                off = *(u32 *)(buf + 0x40);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x44),
++                                              "MapsInfo*", reg, 7);
++                if (*(u32 *)(buf + 0x44) > 0 && !head)
++                        goto fail;
++                reg->maps = head;
++
++                off = *(u32 *)(buf + 0x48);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x4c),
++                                              "HMapsInfo*", reg, 8);
++                if (*(u32 *)(buf + 0x4c) > 0 && !head)
++                        goto fail;
++                reg->hmaps = head;
++
++                off = *(u32 *)(buf + 0x50);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x54),
++                                              "StatInfo*", reg, 9);
++                if (*(u32 *)(buf + 0x54) > 0 && !head)
++                        goto fail;
++                reg->stat = head;
++
++                off = *(u32 *)(buf + 0x58);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x5c),
++                                              "HOpenInfo*", reg, 10);
++                if (*(u32 *)(buf + 0x5c) > 0 && !head)
++                        goto fail;
++                reg->hopen = head;
++
++                off = *(u32 *)(buf + 0x60);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x64),
++                                              "FstatatInfo*", reg, 11);
++                if (*(u32 *)(buf + 0x64) > 0 && !head)
++                        goto fail;
++                reg->fstatat = head;
++
++                off = *(u32 *)(buf + 0x68);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x6c),
++                                              "StatfsInfo*", reg, 12);
++                if (*(u32 *)(buf + 0x6c) > 0 && !head)
++                        goto fail;
++                reg->statfs = head;
++
++                off = *(u32 *)(buf + 0x70);
++                head = kcfg_parse_noflag_list(buf, &off, *(u32 *)(buf + 0x74),
++                                              "FaccessatInfo*", reg, 13);
++                if (*(u32 *)(buf + 0x74) > 0 && !head)
++                        goto fail;
++                reg->faccessat = head;
++        }
++
++        printk("kcfg kcfg_init finish\n");
++        g_kcfg = reg;           /* publish only after full parse */
++        return;
++
++fail:
++        kcfg_free_bin(reg);
++        kfree(reg);
++        kfree(buf);
++}
++
++/* ---- lookups (walk the 14 registry lists, all gated by g_kcfg_switch) ---- */
++
++bool kcfg_check_pkg(const char *pkg_name, const int *ids, int count)
++{
++        struct kcfg_reg *reg = g_kcfg;
++        struct PkgInfo *p;
++        int i;
++
++        if (count <= 0)
++                return false;
++        if (!g_kcfg_switch)
++                return false;
++        for (i = 0; i < count; i++) {
++                if (ids[i] == 0)
++                        return true;
++                if (!reg)
++                        continue;
++                for (p = reg->pkg; p; p = p->next)
++                        if (p->id == ids[i] && !strcmp(p->name, pkg_name))
++                                return true;
++        }
++        return false;
++}
++
++struct PkgInfo *kcfg_getPkgInfo(int id)
++{
++        struct PkgInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->pkg; p; p = p->next)
++                if (p->id == id)
++                        return p;
++        return NULL;
++}
++
++struct NameInfo *kcfg_getNameInfo(const char *name)
++{
++        struct NameInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->name; p; p = p->next)
++                if (!strcmp(p->name, name))
++                        return p;
++        return NULL;
++}
++
++struct NameInfo *kcfg_getPathInfo(const char *path)
++{
++        struct NameInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->path; p; p = p->next)
++                if (!strncmp(path, p->name, p->len))
++                        return p;
++        return NULL;
++}
++
++struct NameInfo *kcfg_getSpecInfo(const char *name)
++{
++        struct NameInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->spec; p; p = p->next)
++                if (!strcmp(p->name, name))
++                        return p;
++        return NULL;
++}
++
++struct ElfInfo *kcfg_getElfInfo(int key)
++{
++        struct ElfInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->elf; p; p = p->next) {
++                u32 i;
++
++                if (p->n_triggers <= 0)
++                        continue;
++                for (i = 0; i < p->n_triggers; i++)
++                        if (p->triggers[i] == key)
++                                return p;
++        }
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getWtrInfo(const char *path)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->wtr; p; p = p->next)
++                if (!strcmp(p->name, path))
++                        return p;
++        return NULL;
++}
++
++struct RdrInfo *kcfg_getRdrInfo(const char *buf, int len)
++{
++        struct RdrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->rdr; p; p = p->next)
++                if (p->sig_len == (u32)len &&
++                    !bcmp(buf, p->sig, len))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getMapsInfo(const char *name)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->maps; p; p = p->next)
++                if (strstr(name, p->name))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getHMapsInfo(const char *name)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->hmaps; p; p = p->next)
++                if (strstr(name, p->name))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getStatInfo(const char *name)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->stat; p; p = p->next)
++                if (!strcmp(p->name, name))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getHOpenInfo(const char *name)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->hopen; p; p = p->next)
++                if (!strcmp(p->name, name))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getFstatatInfo(const char *path)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->fstatat; p; p = p->next)
++                if (!strcmp(p->name, path))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getStatfsInfo(const char *path)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->statfs; p; p = p->next)
++                if (!strcmp(p->name, path))
++                        return p;
++        return NULL;
++}
++
++struct WtrInfo *kcfg_getFaccessatInfo(const char *path)
++{
++        struct WtrInfo *p;
++
++        if (!g_kcfg_switch || !g_kcfg)
++                return NULL;
++        for (p = g_kcfg->faccessat; p; p = p->next)
++                if (!strcmp(p->name, path))
++                        return p;
++        return NULL;
++}
+diff --git a/fs/ld_file.c b/fs/ld_file.c
+new file mode 100644
+--- /dev/null
++++ b/fs/ld_file.c
+@@ -0,0 +1,347 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * fs/ld_file.c — LDPlayer ld_* file/uid helpers (reconstructed).
++ *
++ * Function-level reconstruction of the LDPlayer 14 kernel additions
++ * shipped at 0xffffffff8109c180 (uid helpers), 0xffffffff811ea460/
++ * 0xffffffff811ea6d0 (cmdline cache pair) and 0xffffffff81253800
++ * (ld_skip_file), plus the g_whitelist data at 0xffffffff823404e0.
++ *
++ * App-identity tracking: the guest signals app starts by unlinking
++ * "/mnt/expand/data/<app_uid>/<package>" (hook in do_unlinkat);
++ * ld_update_android_cmdline_cache() records uid -> package in an
++ * 80-slot LRU cache; ld_current_android_cmdline_cache() answers
++ * "what package is current?" for every kcfg hook.
++ *
++ * ld_skip_file() is the root-toggle "wall": when the guest writes
++ * /mnt/expand/no_su (root toggle OFF) any path ending in "su" is
++ * hidden (-ENOENT) from path walks, except /system/bin/su when the
++ * kcfg NameInfo/PathInfo/SpecInfo rules take over per-package hiding.
++ */
++#include <linux/kernel.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/cred.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/path.h>
++#include <linux/namei.h>
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/ld_kcfg.h>
++
++/*
++ * LDPlayer's own packages (g_whitelist @ 0xffffffff823404e0 in the
++ * shipped kernel, 9 entries — the prefix entries "com.android." and
++ * "android.process." only matter to the strstr()/prefix users).
++ */
++const char *g_whitelist[9] = {
++        "com.android.ld.appstore",
++        "com.ldmnq.launcher",
++        "com.android.flysilkworm",
++        "com.cyanogenmod.filemanager",
++        "com.android.",
++        "android.ext.services",
++        "android.process.",
++        "com.moaigames.ti",
++        "com.moaigames.tworld",
++};
++
++/* ---- uid helpers (identical twins, 0x40 bytes each in the shipped image) ---- */
++
++int ld_get_android_app_uid(void)
++{
++        struct task_struct *t = current;
++
++        if (!t || !t->cred || !t->mm)
++                return -1;
++        return t->cred->uid.val > 9999 ? t->cred->uid.val : -1;
++}
++
++int ld_current_android_uid(void)
++{
++        struct task_struct *t = current;
++
++        if (!t || !t->cred || !t->mm)
++                return -1;
++        return t->cred->uid.val > 9999 ? t->cred->uid.val : -1;
++}
++
++/* ---- uid -> package cmdline cache (80 slots of 0x80 bytes) ---- */
++
++#define LD_CMD_CACHE_SLOTS      80
++#define LD_CMD_LEN              120     /* 0x80 - 8 */
++
++struct ld_cmd_entry {
++        int uid;
++        int stamp;              /* -1 = pinned (whitelisted) */
++        char cmd[LD_CMD_LEN];
++};
++
++static struct ld_cmd_entry ld_cmd_cache[LD_CMD_CACHE_SLOTS];
++static spinlock_t ld_cmd_lock;
++static int ld_cmd_total;
++
++char *ld_current_android_cmdline_cache(char *buf, int len)
++{
++        int uid, i;
++
++        buf[0] = '\0';
++        uid = ld_current_android_uid();
++        if (uid == -1)
++                return NULL;
++        spin_lock(&ld_cmd_lock);
++        if (++ld_cmd_total == -1) {
++                /*
++                 * 2^31 wrap: rebuild — drop entries with stamp != -1
++                 * (compaction, re-scanned on a dead slot).
++                 */
++                ld_cmd_total = 0;
++                for (i = 0; i < LD_CMD_CACHE_SLOTS; ) {
++                        int j;
++
++                        if (ld_cmd_cache[i].uid == 0)
++                                goto scan;
++                        if (ld_cmd_cache[i].stamp == -1) {
++                                i++;
++                                continue;
++                        }
++                        for (j = i; j + 1 < LD_CMD_CACHE_SLOTS &&
++                                   ld_cmd_cache[j + 1].uid != 0; j++)
++                                ld_cmd_cache[j] = ld_cmd_cache[j + 1];
++                        memset(&ld_cmd_cache[LD_CMD_CACHE_SLOTS - 1], 0,
++                               sizeof(ld_cmd_cache[0]));
++                }
++        }
++scan:
++        for (i = 0; i < LD_CMD_CACHE_SLOTS; i++) {
++                if (ld_cmd_cache[i].uid == uid) {
++                        if (ld_cmd_cache[i].stamp != -1)
++                                ld_cmd_cache[i].stamp = ld_cmd_total;
++                        strncpy(buf, ld_cmd_cache[i].cmd, len);
++                        buf[len - 1] = '\0';
++                        spin_unlock(&ld_cmd_lock);
++                        return buf;
++                }
++        }
++        spin_unlock(&ld_cmd_lock);
++        return NULL;
++}
++
++bool ld_update_android_cmdline_cache(int uid, const char *cmd, bool whitelisted)
++{
++        int i;
++
++        if (ld_current_android_uid() != -1)
++                return false;
++        spin_lock(&ld_cmd_lock);
++        if (++ld_cmd_total == -1) {
++                ld_cmd_total = 0;
++                for (i = 0; i < LD_CMD_CACHE_SLOTS; ) {
++                        int j;
++
++                        if (ld_cmd_cache[i].uid == 0)
++                                break;
++                        if (ld_cmd_cache[i].stamp == -1) {
++                                i++;
++                                continue;
++                        }
++                        for (j = i; j + 1 < LD_CMD_CACHE_SLOTS &&
++                                   ld_cmd_cache[j + 1].uid != 0; j++)
++                                ld_cmd_cache[j] = ld_cmd_cache[j + 1];
++                        memset(&ld_cmd_cache[LD_CMD_CACHE_SLOTS - 1], 0,
++                               sizeof(ld_cmd_cache[0]));
++                }
++        }
++
++        /* existing entry with the same package name */
++        for (i = 0; i < LD_CMD_CACHE_SLOTS; i++) {
++                if (ld_cmd_cache[i].uid != 0 &&
++                    !strcmp(ld_cmd_cache[i].cmd, cmd)) {
++                        ld_cmd_cache[i].uid = uid;
++                        if (!whitelisted)
++                                ld_cmd_cache[i].stamp = ld_cmd_total;
++                        goto unlock;
++                }
++        }
++
++        /* victim: first empty slot (stamp == 0), else minimum stamp
++         * (pinned entries have stamp == -1 and never lose the LRU scan) */
++        {
++                int victim = -1;
++                unsigned int min;
++
++                for (i = 0; i < LD_CMD_CACHE_SLOTS; i++) {
++                        if (ld_cmd_cache[i].stamp == 0) {
++                                victim = i;
++                                break;
++                        }
++                }
++                if (victim < 0) {
++                        min = (unsigned int)ld_cmd_cache[0].stamp;
++                        victim = 0;
++                        for (i = 1; i < LD_CMD_CACHE_SLOTS; i++) {
++                                if ((unsigned int)ld_cmd_cache[i].stamp < min) {
++                                        min = (unsigned int)ld_cmd_cache[i].stamp;
++                                        victim = i;
++                                }
++                        }
++                        if (min == (unsigned int)-1)
++                                victim = -1;    /* all slots pinned */
++                }
++                if (victim >= 0) {
++                        ld_cmd_cache[victim].uid = uid;
++                        ld_cmd_cache[victim].stamp = whitelisted ? -1 : ld_cmd_total;
++                        strncpy(ld_cmd_cache[victim].cmd, cmd, 0x77);
++                        ld_cmd_cache[victim].cmd[0x77] = '\0';
++                }
++        }
++unlock:
++        spin_unlock(&ld_cmd_lock);
++        return true;
++}
++
++/* ---- the su-wall ---- */
++
++/*
++ * su-state machine: "/mnt/expand/no_su" (root off) => 1 (hide),
++ * "/mnt/expand/has_su" (root on) => 2 (don't hide); 0 = unset.
++ * Only a non-app process (ldinit) latches the state, under its lock.
++ * (Shipped as the function-static "res" inside ld_close_rootype(),
++ * which gcc inlines into ld_skip_file — hence the kallsyms name
++ * ld_close_rootype.res @ 0xffffffff8293ef50 in the shipped image.)
++ */
++static int __ld_close_rootype_res __asm__("ld_close_rootype.res");
++static spinlock_t __ld_close_rootype_lock;
++
++static int ld_close_rootype(const char *name, int uid)
++{
++	if (__ld_close_rootype_res == 0) {
++		spin_lock(&__ld_close_rootype_lock);
++		if (__ld_close_rootype_res == 0 && uid == -1) {
++			if (!strcmp(name, "/mnt/expand/no_su"))
++				__ld_close_rootype_res = 1;
++			else if (!strcmp(name, "/mnt/expand/has_su"))
++				__ld_close_rootype_res = 2;
++		}
++		spin_unlock(&__ld_close_rootype_lock);
++	}
++	return __ld_close_rootype_res;
++}
++
++static bool ld_is_subthread(void)
++{
++        struct task_struct *t = current;
++        int tgid, pid;
++
++        tgid = __task_pid_nr_ns(t, PIDTYPE_TGID, NULL);
++        pid = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
++        return tgid != pid;
++}
++
++static bool ld_kcfg_hide_for_pkg(struct NameInfo *node)
++{
++        char cmd[64];
++
++        if (!node)
++                return false;
++        if (!ld_current_android_cmdline_cache(cmd, sizeof(cmd)))
++                return false;
++        for (int i = 0; i < 9; i++)
++                if (!strcmp(cmd, g_whitelist[i]))
++                        return false;   /* whitelisted: never hide */
++        if (kcfg_check_pkg(cmd, node->ids, node->count)) {
++                if (node->flag == 0)
++                        return true;    /* hide for everyone in the group */
++                return ld_is_subthread();       /* hide only in sub-threads */
++        }
++        return false;
++}
++
++bool ld_skip_file(const char *name, struct path *path)
++{
++        int uid = ld_current_android_uid();
++        int state = ld_close_rootype(name, uid);
++        size_t len;
++        int i;
++        char buf[512];
++        char *p;
++
++        if (state == 1) {
++                len = strlen(name);
++                if (len >= 3 && name[len - 3] == '/' &&
++                    name[len - 2] == 's' && name[len - 1] == 'u') {
++                        /* a su-suffixed path: hide unless it is a real su binary */
++                        buf[sizeof(buf) - 1] = '\0';
++                        p = d_path(path, buf, sizeof(buf) - 1);
++                        if (!IS_ERR(p)) {
++                                if (!strcmp(p, "/system/bin/su") &&
++                                    !strcmp(p, "/system/xbin/su"))
++                                        goto app_gate;  /* dead in practice */
++                                return true;    /* HIDE */
++                        }
++                }
++        }
++
++app_gate:
++        if (uid == -1)
++                return false;
++        /*
++         * The kcfg-driven hiding only applies to paths under /data/, and
++         * (for /data/ paths) only to the packages LDPlayer tracks:
++         * g_whitelist[0..2] plus a few store packages.
++         */
++        if (!strncmp(name, "/data/", 6)) {
++                if (!strstr(name, g_whitelist[0]) &&
++                    !strstr(name, g_whitelist[1]) &&
++                    !strstr(name, g_whitelist[2]) &&
++                    !strstr(name, "com.google.android.") &&
++                    !strstr(name, "LDAppStore") &&
++                    !strstr(name, "ldAppStore") &&
++                    !strstr(name, "com.android.googleinstaller"))
++                        return false;
++        }
++
++        /* NameInfo: hide by basename */
++        {
++                char *base = strrchr(name, '/');
++
++                if (base)
++                        base++;
++                else
++                        base = (char *)name;
++                if (ld_kcfg_hide_for_pkg(kcfg_getNameInfo(base)))
++                        return true;
++        }
++
++        /* PathInfo: hide by d_path() prefix (only for names with a "." component) */
++        if (path && name[0]) {
++                for (i = 1; name[i]; i++) {
++                        u16 w = *(const u16 *)&name[i - 1];
++
++                        if (w == *(const u16 *)"./" || w == *(const u16 *)"/.") {
++                                p = d_path(path, buf, sizeof(buf));
++                                if (!IS_ERR(p)) {
++                                        struct NameInfo *node = kcfg_getPathInfo(p);
++
++                                        if (ld_kcfg_hide_for_pkg(node))
++                                                return true;
++                                } else {
++                                        struct NameInfo *node = kcfg_getPathInfo(name);
++
++                                        if (ld_kcfg_hide_for_pkg(node))
++                                                return true;
++                                }
++                                break;
++                        }
++                }
++        }
++
++        /* SpecInfo: hide by full name */
++        if (ld_kcfg_hide_for_pkg(kcfg_getSpecInfo(name)))
++                return true;
++
++        return false;
++}
+diff --git a/mm/ld_mmworker.c b/mm/ld_mmworker.c
+new file mode 100644
+--- /dev/null
++++ b/mm/ld_mmworker.c
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mm/ld_mmworker.c — LDPlayer page-cache reclaim governor (reconstructed).
++ *
++ * Function-level reconstruction of the LDPlayer 14 kernel additions
++ * shipped in the mm region (0xffffffff811ea460-0xffffffff811eb0e0 and
++ * 0xffffffff811db3c0/0xffffffff811dce60 forks), driven by the
++ * __FILE__ string "mm/ld_mmworker.c" and the initcall
++ * __initcall__kmod_ld_mmworker__362_179_ld_reclaim_initcall7.
++ *
++ * Behavior: when a GFP_KERNEL-class allocation happens while the node
++ * file cache exceeds a per-profile limit (see ld_cache_limits below),
++ * the allocator queues one asynchronous reclaim job on system_wq that
++ * first reclaims inside the allocator's memcg, then globally, until
++ * the cache is back under the limit.  Apps in the 19-entry list below
++ * (LDPlayer's "big app" list) suppress the reclaim for 900 jiffies per
++ * hit — game/app performance protection on an emulator.
++ */
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/mm.h>
++#include <linux/mmzone.h>
++#include <linux/gfp.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/string.h>
++#include <linux/memcontrol.h>
++#include <linux/vmstat.h>
++#include <linux/atomic.h>
++#include <linux/ld_kcfg.h>
++#include "internal.h"
++
++
++int sysctl_multi_user;
++int sysctl_disk_ssd = 1;
++
++static const char *ld_skip_free_cache_pkgs[19] = {
++/* LDPlayer protected-app list (@ 0xffffffff8208b330 in the shipped image, 19 entries) */
++        "com.ss.android.ugc.aweme",
++        "com.phoenix.read",
++        "com.dragon.read",
++        "com.xs.fm",
++        "com.xs.fm.lite",
++        "com.smile.gifmaker",
++        "tv.danmaku.bili",
++        "com.ss.android.ugc.live",
++        "com.tencent.tmgp.sgame",
++        "com.ss.android.ugc.trill",
++        "com.zhiliaoapp.musically",
++        "com.ss.android.ugc.trill",
++        "com.ss.android.ugc.aweme.mobile",
++        "com.ss.android.ugc.tiktok.lite",
++        "com.zhiliaoapp.musically.go",
++        "com.google.android.youtube",
++        "com.phoenix.read.oversea.gp",
++        "com.kylin.read",
++        "com.phoenix.read",
++};
++
++static unsigned long last_trigger_jiffies;
++
++/*
++ * node file cache = NR_FILE_PAGES - NR_SHMEM.
++ * (The shipped image indexes vm_node_stat[19] / vm_node_stat[23]; the
++ * shipped tree evidently carries 8 LDPlayer-added node stat items
++ * before NR_FILE_PAGES, so those indices correspond to the classic
++ * FILE_PAGES/SHMEM pair reproduced here by name.)
++ */
++long ld_current_file_cache_pages(void)
++{
++        long a, b;
++
++        a = atomic_long_read(&vm_node_stat[NR_FILE_PAGES]);
++        if (a < 0)
++                a = 0;
++        b = atomic_long_read(&vm_node_stat[NR_SHMEM]);
++        if (b < 0)
++                b = 0;
++        return a - b;
++}
++
++unsigned long ld_get_cache_limit(void)
++{
++        /*
++         * Page-cache ceilings in pages, indexed by
++         * [2 * (sysctl_multi_user > 0) + (sysctl_disk_ssd == 1)]
++         * (shipped values @ 0xffffffff82067920 as the function-static
++         * array — hence the kallsyms name
++         * ld_get_cache_limit.cache_limits in the shipped image).
++         */
++        static unsigned long cache_limits[4]
++		__asm__("ld_get_cache_limit.cache_limits") = {
++                81920,  /* multi=0, ssd=0: 320 MiB */
++                81920,  /* multi=0, ssd=1 */
++                65536,  /* multi=1, ssd=0: 256 MiB */
++                25600,  /* multi=1, ssd=1: 100 MiB */
++        };
++        unsigned long multi = sysctl_multi_user > 0 ? 2 : 0;
++        unsigned long ssd = sysctl_disk_ssd == 1 ? 1 : 0;
++
++        return cache_limits[multi + ssd];
++}
++
++#define LD_SKIP_FREE_WINDOW     900     /* jiffies, 0x384 */
++
++bool ld_skip_free_cache(void)
++{
++        unsigned long now = jiffies;
++        bool matched = false;
++        int i;
++
++        if (last_trigger_jiffies != 0 &&
++            (long)(last_trigger_jiffies - now + LD_SKIP_FREE_WINDOW) >= 0)
++                return true;
++        {
++                char cmd[64];
++
++                if (ld_current_android_cmdline_cache(cmd, sizeof(cmd))) {
++                        for (i = 0; i < 19; i++) {
++                                if (!strcmp(cmd, ld_skip_free_cache_pkgs[i])) {
++                                        last_trigger_jiffies = now;
++                                        matched = true;
++                                        break;
++                                }
++                        }
++                }
++        }
++        return matched;
++}
++
++/*
++ * One-shot async reclaim context: the memcg of whichever task tripped
++ * the limit is pinned (css refcount) so the worker can reclaim inside
++ * it, then cleared again.
++ */
++static struct {
++        struct work_struct work;
++        struct mem_cgroup *memcg;
++        gfp_t gfp;
++        int busy;
++        bool enabled;
++} ld_reclaim_ctx;
++
++void ld_async_reclaim(gfp_t gfp)
++{
++        struct mem_cgroup *memcg;
++
++        if (!ld_reclaim_ctx.enabled)
++                return;
++        if (cmpxchg(&ld_reclaim_ctx.busy, 0, 1) != 0)
++                return;
++
++        memcg = mem_cgroup_from_task(current);
++        if (ld_reclaim_ctx.memcg) {
++                if (ld_reclaim_ctx.gfp)
++                        WARN_ON(1);
++        } else if (WARN_ON(ld_reclaim_ctx.gfp)) {
++                /* ctx.gfp set but no memcg: inconsistent */
++        }
++
++        if (memcg) {
++                rcu_read_lock();
++                if (percpu_ref_tryget(&memcg->css.refcnt))
++                        ld_reclaim_ctx.memcg = memcg;
++                rcu_read_unlock();
++        }
++        ld_reclaim_ctx.gfp = gfp;
++        queue_work_on(WORK_CPU_UNBOUND, system_wq, &ld_reclaim_ctx.work);
++}
++
++static void ld_reclaim_worker(struct work_struct *work)
++{
++        long pages = ld_current_file_cache_pages();
++        unsigned long limit = ld_get_cache_limit();
++        unsigned long target, freed = 0;
++        struct mem_cgroup *memcg;
++
++        if (pages - limit < 0x21)
++                target = 0x20;
++        else
++                target = pages - limit;
++        if (pages <= limit)
++                target = 0x20;
++
++        memcg = ld_reclaim_ctx.memcg;
++        ld_reclaim_ctx.memcg = NULL;
++        if (memcg) {
++                freed = ld_try_to_free_mem_cgroup_pages(memcg, target,
++                                                        ld_reclaim_ctx.gfp, 4);
++                css_put(&memcg->css);
++        }
++        if (target > freed)
++                ld_try_to_free_pages(
++                        node_zonelist(first_online_node, GFP_KERNEL),
++                        9, GFP_KERNEL, NULL, target - freed);
++
++        ld_reclaim_ctx.gfp = 0;
++        ld_reclaim_ctx.busy = 0;
++}
++
++static int __init ld_reclaim_initcall(void)
++{
++        INIT_WORK(&ld_reclaim_ctx.work, ld_reclaim_worker);
++        ld_reclaim_ctx.memcg = NULL;
++        ld_reclaim_ctx.gfp = 0;
++        ld_reclaim_ctx.busy = 0;
++        ld_reclaim_ctx.enabled = true;
++        return 0;
++}
++/* shipped: __initcall__kmod_ld_mmworker__362_179_ld_reclaim_initcall7 (level 7 = late) */
++late_initcall(ld_reclaim_initcall);
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/ld_kcfg.h b/include/linux/ld_kcfg.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/ld_kcfg.h
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * include/linux/ld_kcfg.h — LDPlayer kcfg/ld_* delta (reconstructed).
++ *
++ * Function-level reconstruction of the LDPlayer 14 kernel additions
++ * (Linux 5.15.178+, KernelSU 32680-5): the in-kernel "kcfg" per-app
++ * config/spoofing subsystem, the ld_* helpers (uid/cmdline cache,
++ * ld_skip_file su-wall, mm reclaim family) and their hook points.
++ * See LDPlayer14_KernelSU_RE_Dossier.md (§5.2, §6, §7.2) for the
++ * binary evidence.  Not present in upstream kernels.
++ *
++ * Node layouts below reproduce the offsets verified in the shipped
++ * vmlinux (0xffffffff812868c0-0xffffffff812887e0 region):
++ *   PkgInfo   0x18 {id, len, name, next}
++ *   NameInfo  0x28 {len, name, flag(s8), count, ids, next}  (name/path/spec)
++ *   ElfInfo   0x28 {n_triggers, triggers, n_pkgs, pkg_ids, next}
++ *   WtrInfo   0x28 {len, name, count, ids, next}  (wtr/maps/hmaps/stat/
++ *              hopen/fstatat/statfs/faccessat share this shape)
++ *   RdrInfo   0x48 {path_len, path, sig_len, sig, repl_len, repl,
++ *                   n_pkgs, pkg_ids, next}
++ */
++#ifndef _LINUX_LD_KCFG_H
++#define _LINUX_LD_KCFG_H
++
++#include <linux/types.h>
++#include <linux/gfp.h>
++
++struct path;
++struct zonelist;
++struct mem_cgroup;
++
++/* ---- LDPlayer kcfg blob delivery ---- */
++#define KCFG_VERSION            231127  /* blob version, matches "kcfg_bin_231127" */
++#define KCFG_SUFFIX             "kcfg_bin_231127"
++
++/* registry: 14 list heads, kmalloc(0x70), published after full parse */
++struct kcfg_reg {
++        struct PkgInfo  *pkg;           /* +0x00 by-app-id list */
++        struct NameInfo *name;          /* +0x08 */
++        struct NameInfo *path;          /* +0x10 */
++        struct NameInfo *spec;          /* +0x18 */
++        struct ElfInfo  *elf;           /* +0x20 */
++        struct WtrInfo  *wtr;           /* +0x28 */
++        struct RdrInfo  *rdr;           /* +0x30 */
++        struct WtrInfo  *maps;          /* +0x38 */
++        struct WtrInfo  *hmaps;         /* +0x40 */
++        struct WtrInfo  *stat;          /* +0x48 */
++        struct WtrInfo  *hopen;         /* +0x50 */
++        struct WtrInfo  *fstatat;       /* +0x58 */
++        struct WtrInfo  *statfs;        /* +0x60 */
++        struct WtrInfo  *faccessat;     /* +0x68 */
++};
++
++struct PkgInfo {                        /* 0x18 */
++        int             id;             /* +0x00 */
++        u32             len;            /* +0x04 */
++        char            *name;          /* +0x08 */
++        struct PkgInfo  *next;          /* +0x10 */
++};
++
++struct NameInfo {                       /* 0x28, with flag byte */
++        u32             len;            /* +0x00 */
++        char            *name;          /* +0x08 */
++        s8              flag;           /* +0x10 */
++        u32             count;          /* +0x14 */
++        int             *ids;           /* +0x18 */
++        struct NameInfo *next;          /* +0x20 */
++};
++
++struct ElfInfo {                        /* 0x28 */
++        u32             n_triggers;     /* +0x00 */
++        int             *triggers;      /* +0x08 */
++        u32             n_pkgs;         /* +0x10 */
++        int             *pkg_ids;       /* +0x18 */
++        struct ElfInfo  *next;          /* +0x20 */
++};
++
++struct WtrInfo {                        /* 0x28, no flag byte */
++        u32             len;            /* +0x00 */
++        char            *name;          /* +0x08 */
++        u32             count;          /* +0x10 */
++        int             *ids;           /* +0x18 */
++        struct WtrInfo  *next;          /* +0x20 */
++};
++
++struct RdrInfo {                        /* 0x48 */
++        u32             path_len;       /* +0x00 */
++        char            *path;          /* +0x08 */
++        u32             sig_len;                /* +0x10 */
++        char            *sig;           /* +0x18 */
++        u32             repl_len;               /* +0x20 */
++        char            *repl;          /* +0x28 */
++        u32             n_pkgs;         /* +0x30 */
++        int             *pkg_ids;       /* +0x38 */
++        struct RdrInfo  *next;          /* +0x40 */
++};
++
++void kcfg_init(const char *buf, int len);
++void kcfg_free_bin(struct kcfg_reg *reg);
++void set_kcfg_switch(bool on);
++bool kcfg_check_pkg(const char *pkg_name, const int *ids, int count);
++
++struct PkgInfo  *kcfg_getPkgInfo(int id);
++struct NameInfo *kcfg_getNameInfo(const char *name);
++struct NameInfo *kcfg_getPathInfo(const char *path);
++struct NameInfo *kcfg_getSpecInfo(const char *name);
++struct ElfInfo  *kcfg_getElfInfo(int key);
++struct WtrInfo  *kcfg_getWtrInfo(const char *path);
++struct RdrInfo  *kcfg_getRdrInfo(const char *buf, int len);
++struct WtrInfo  *kcfg_getMapsInfo(const char *name);
++struct WtrInfo  *kcfg_getHMapsInfo(const char *name);
++struct WtrInfo  *kcfg_getStatInfo(const char *name);
++struct WtrInfo  *kcfg_getHOpenInfo(const char *name);
++struct WtrInfo  *kcfg_getFstatatInfo(const char *path);
++struct WtrInfo  *kcfg_getStatfsInfo(const char *path);
++struct WtrInfo  *kcfg_getFaccessatInfo(const char *path);
++
++extern bool g_kcfg_switch;                      /* "stat kcfg_on/kcfg_off" toggles this */
++extern const char *g_whitelist[9];              /* LDPlayer protected packages */
++extern bool g_kcfg_jkchess_ios_switch;          /* do_faccessat() magic names toggle this */
++
++/* ---- ld_* helpers (fs/ld_file.c) ---- */
++int ld_get_android_app_uid(void);
++int ld_current_android_uid(void);
++char *ld_current_android_cmdline_cache(char *buf, int len);
++bool ld_update_android_cmdline_cache(int uid, const char *cmd, bool whitelisted);
++bool ld_skip_file(const char *name, struct path *path);
++
++/* ---- mm reclaim hooks (mm/ld_mmworker.c) ---- */
++long ld_current_file_cache_pages(void);
++unsigned long ld_get_cache_limit(void);
++bool ld_skip_free_cache(void);
++void ld_async_reclaim(gfp_t gfp);
++unsigned long ld_try_to_free_pages(struct zonelist *zonelist, int order,
++                                   gfp_t gfp_mask, nodemask_t *nodemask,
++                                   unsigned long nr_to_reclaim);
++unsigned long ld_try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
++                                              unsigned long nr_pages,
++                                              gfp_t gfp_mask,
++                                              unsigned int priority);
++
++#endif /* _LINUX_LD_KCFG_H */
+diff --git a/fs/Kconfig b/fs/Kconfig
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -388,3 +388,13 @@
+ 	bool
+ 
+ endmenu
++
++config LDKCFG
++	bool "LDPlayer kcfg/ld_* delta (reconstructed per-app spoofing subsystem)"
++	default y
++	help
++	  Function-level reconstruction of the LDPlayer 14 kernel additions:
++	  the in-kernel "kcfg" per-app config/spoofing subsystem, the ld_*
++	  helpers (uid/cmdline cache, ld_skip_file su-wall, page-cache
++	  reclaim governor) and their hook points.  Enable for full
++	  fingerprint parity with the shipped LDPlayer 14 kernel.
+diff --git a/fs/Makefile b/fs/Makefile
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -8,6 +8,7 @@
+ 
+ subdir-ccflags-y += -DANDROID_GKI_VFS_EXPORT_ONLY=VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver
+ 
++
+ obj-y :=	open.o read_write.o file_table.o super.o \
+ 		char_dev.o stat.o exec.o pipe.o namei.o fcntl.o \
+ 		ioctl.o readdir.o select.o dcache.o inode.o \
+@@ -141,3 +142,6 @@
+ obj-$(CONFIG_EROFS_FS)		+= erofs/
+ obj-$(CONFIG_VBOXSF_FS)		+= vboxsf/
+ obj-$(CONFIG_ZONEFS_FS)		+= zonefs/
++
++# LDPlayer kcfg/ld_* delta (reconstructed; see fs/ld_kcfg.c)
++obj-$(CONFIG_LDKCFG) += ld_kcfg.o ld_file.o
+diff --git a/fs/namei.c b/fs/namei.c
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -43,6 +43,7 @@
+ #include <linux/susfs_def.h>
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ 
++#include <linux/ld_kcfg.h>
+ #include "internal.h"
+ #include "mount.h"
+ 
+@@ -2580,6 +2581,8 @@
+ 		nd->path.dentry = NULL;
+ 	}
+ 	terminate_walk(nd);
++        if (!err)
++                err = ld_skip_file(nd->name->name, path) ? -ENOENT : 0;
+ 	return err;
+ }
+ 
+@@ -2618,6 +2621,8 @@
+ 		nd->path.dentry = NULL;
+ 	}
+ 	terminate_walk(nd);
++        if (!err)
++                err = ld_skip_file(nd->name->name, parent) ? -ENOENT : 0;
+ 	return err;
+ }
+ 
+@@ -4006,8 +4011,14 @@
+ 	}
+ #endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ 	if (likely(!error)) {
+-		if (likely(file->f_mode & FMODE_OPENED))
++                if (likely(file->f_mode & FMODE_OPENED)) {
++                        /* LDPlayer: hide configured paths from open() */
++                        if (ld_skip_file(nd->name->name, &file->f_path)) {
++                                fput(file);
++                                return ERR_PTR(-ENOENT);
++                        }
+ 			return file;
++                }
+ 		WARN_ON(1);
+ 		error = -EINVAL;
+ 	}
+@@ -4631,6 +4642,41 @@
+ 		goto retry;
+ 	}
+ exit1:
++        /*
++         * LDPlayer: the guest signals app identity by unlinking
++         * "/mnt/expand/data/<app_uid>/<package>" (parsed only for the
++         * expected 5-slash shape and bounded length, exactly like the
++         * shipped kernel's pre-filter).
++         */
++        {
++                const char *n = name->name;
++                int slashes = 0;
++                size_t i;
++
++                if (n) {
++                        for (i = 0; n[i]; i++)
++                                if (n[i] == '/')
++                                        slashes++;
++                        if (slashes == 5 && strlen(n) <= 0x9f) {
++                                unsigned int app_uid;
++                                char cmd[160];
++                                bool wl = false;
++                                int k;
++
++                                if (sscanf(n, "/mnt/expand/data/%u/%s",
++                                           &app_uid, cmd) == 2 &&
++                                    app_uid >= 10000 && app_uid <= 19999 &&
++                                    strchr(cmd, '.')) {
++                                        for (k = 0; k < 9; k++)
++                                                if (!strcmp(cmd, g_whitelist[k])) {
++                                                        wl = true;
++                                                        break;
++                                                }
++                                        ld_update_android_cmdline_cache(app_uid, cmd, wl);
++                                }
++                        }
++                }
++        }
+ 	putname(name);
+ 	return error;
+ 
+diff --git a/fs/read_write.c b/fs/read_write.c
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -23,6 +23,7 @@
+ #include "internal.h"
+ 
+ #include <linux/uaccess.h>
++#include <linux/ld_kcfg.h>
+ #include <asm/unistd.h>
+ 
+ const struct file_operations generic_ro_fops = {
+@@ -616,11 +617,92 @@
+ 
+ 	if (f.file) {
+ 		loff_t pos, *ppos = file_ppos(f.file);
++
+ 		if (ppos) {
+ 			pos = *ppos;
+ 			ppos = &pos;
+ 		}
++		/*
++		 * LDPlayer kcfg hooks: small read_iter-only regular-file
++		 * reads are redirected through a kernel buffer so the
++		 * e_machine of "/system/**.so" reads can be rewritten
++		 * x86->ARM for kcfg-listed packages (native-bridge
++		 * spoofing), and read signatures can be replaced
++		 * wholesale (RdrInfo rules).
++		 */
++		if (f.file->f_op->read_iter && !f.file->f_op->read &&
++		    count <= 0x1000 &&
++		    S_ISREG(file_inode(f.file)->i_mode)) {
++			char sbuf[0x108], *kbuf;
++
++			if (count >= 0x101)
++				kbuf = kmalloc(count, GFP_KERNEL);
++			else
++				kbuf = sbuf;
++			if (!kbuf) {
++				ret = -ENOMEM;
++			} else {
++				ret = __kernel_read(f.file, kbuf, count, ppos);
++				if (ret > 0) {
++					struct ElfInfo *enode;
++
++					enode = kcfg_getElfInfo((int)ret);
++					if (enode && kbuf[0] == 0x7f &&
++					    kbuf[1] == 'E' && kbuf[2] == 'L' &&
++					    kbuf[3] == 'F') {
++						u16 em = *(u16 *)(kbuf + 0x12);
++
++						if (em == 0x3e || em == 3) {
++							char pkg[0x80];
++
++							ld_current_android_cmdline_cache(pkg, sizeof(pkg));
++							if (kcfg_check_pkg(pkg, enode->pkg_ids,
++									   enode->n_pkgs)) {
++								char pbuf[0x80];
++								char *p = d_path(&f.file->f_path, pbuf, 0x7f);
++								size_t plen;
++
++								if (!IS_ERR(p) &&
++								    (plen = strlen(p)) >= 13 &&
++								    !strncmp(p, "/system/", 8) &&
++								    p[plen-3] == '.' &&
++								    p[plen-2] == 's' &&
++								    p[plen-1] == 'o' &&
++								    __task_pid_nr_ns(current, PIDTYPE_TGID, NULL) !=
++								    __task_pid_nr_ns(current, PIDTYPE_PID, NULL)) {
++									/* EM_386 -> EM_ARM, EM_X86_64 -> EM_AARCH64 */
++									*(u16 *)(kbuf + 0x12) = (em == 3) ? 0x28 : 0xb7;
++								}
++							}
++						}
++					}
++					{
++						struct RdrInfo *rnode;
++
++						rnode = kcfg_getRdrInfo(kbuf, (int)ret);
++						if (rnode) {
++							char pkg[0x80];
++
++							ld_current_android_cmdline_cache(pkg, sizeof(pkg));
++							if (kcfg_check_pkg(pkg, rnode->pkg_ids,
++									   rnode->n_pkgs)) {
++								char pbuf[0x80];
++								char *p = d_path(&f.file->f_path, pbuf, 0x7f);
++
++								if (!IS_ERR(p) && strstr(p, rnode->path))
++									memcpy(kbuf, rnode->repl, ret);
++							}
++						}
++					}
++					if (copy_to_user(buf, kbuf, ret))
++						ret = -EFAULT;
++				}
++				if (kbuf != sbuf)
++					kfree(kbuf);
++			}
++		} else {
+ 		ret = vfs_read(f.file, buf, count, ppos);
++		}
+ 		if (ret >= 0 && ppos)
+			f.file->f_pos = pos;
+ 		fdput_pos(f);
+@@ -643,10 +725,13 @@
+ 	return ksys_read(fd, buf, count);
+ }
+ 
++static spinlock_t kcfg_lock;
++
+ ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
+ {
+ 	struct fd f = fdget_pos(fd);
+ 	ssize_t ret = -EBADF;
++        static bool has_kcfg_init;
+ 
+ 	if (f.file) {
+ 		loff_t pos, *ppos = file_ppos(f.file);
+@@ -657,6 +742,77 @@
+ 		ret = vfs_write(f.file, buf, count, ppos);
+ 		if (ret >= 0 && ppos)
+			f.file->f_pos = pos;
++
++                /*
++                 * LDPlayer: one-shot kcfg blob install — a full write() to any
++                 * path ending in "/kcfg_bin_231127" installs the encrypted
++                 * config (parsed by kcfg_init()).
++                 */
++                if (ret > 0 && ret == count && !has_kcfg_init) {
++                        char pathbuf[256];
++                        char *p = d_path(&f.file->f_path, pathbuf, sizeof(pathbuf));
++
++                        if (!IS_ERR(p)) {
++                                size_t plen = strlen(p);
++
++                                if (plen >= 16 && p[plen - 16] == '/' &&
++                                    !strcmp(p + plen - 15, KCFG_SUFFIX)) {
++                                        spin_lock(&kcfg_lock);
++                                        if (!has_kcfg_init) {
++                                                char *kbuf = kmalloc(count, GFP_KERNEL);
++
++                                                if (!kbuf) {
++                                                        printk("kcfg write kmalloc failed!!\n");
++                                                } else {
++                                                        has_kcfg_init = true;
++                                                        if (copy_from_user(kbuf, buf, count)) {
++                                                                kfree(kbuf);
++                                                                printk("kcfg write copy_from_user failed!!\n");
++                                                        } else {
++                                                                kcfg_init(kbuf, count);
++                                                        }
++                                                }
++                                        }
++                                        spin_unlock(&kcfg_lock);
++                                }
++                        }
++                }
++
++                /*
++                 * LDPlayer: block x86 ELF header writes to kcfg-protected
++                 * paths for kcfg-listed packages (anti-tamper for the
++                 * ARM-spoofed libraries).
++                 */
++                if (count == 0x34 && ret >= 0x14) {
++                        char hdr[20];
++
++                        if (!copy_from_user(hdr, buf, sizeof(hdr)) &&
++                            hdr[0] == 0x7f && hdr[1] == 'E' &&
++                            hdr[2] == 'L' && hdr[3] == 'F') {
++                                u16 em = *(u16 *)(hdr + 0x12);
++
++                                if (em == 0x3e || em == 3) {
++                                        char pathbuf[256];
++                                        char *p = d_path(&f.file->f_path, pathbuf,
++                                                          sizeof(pathbuf));
++
++                                        if (!IS_ERR(p)) {
++                                                struct WtrInfo *node = kcfg_getWtrInfo(p);
++
++                                                if (node) {
++                                                        char cmd[512];
++
++                                                        memset(cmd, 0, sizeof(cmd));
++                                                        ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++                                                        if (kcfg_check_pkg(cmd, node->ids,
++                                                                    node->count))
++                                                                ret = -EFAULT;
++                                                }
++                                        }
++                                }
++                        }
++                }
++
+ 		fdput_pos(f);
+ 	}
+ 
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -20,6 +20,7 @@
+ #include <linux/mount.h>
+ #include <linux/fcntl.h>
+ #include <linux/slab.h>
++#include <linux/ld_kcfg.h>
+ #include <linux/uaccess.h>
+ #include <linux/fs.h>
+ #include <linux/personality.h>
+@@ -452,6 +453,30 @@
+ 	if (res)
+ 		goto out;
+ 
++	/*
++	 * LDPlayer: hide configured paths from access()
++	 * (FaccessatInfo + kcfg_check_pkg -> -ENOENT).
++	 */
++	{
++		char pbuf[256];
++		char *p = d_path(&path, pbuf, sizeof(pbuf));
++
++		if (!IS_ERR(p)) {
++			struct WtrInfo *node = kcfg_getFaccessatInfo(p);
++
++			if (node) {
++				char cmd[64];
++
++				ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++				if (kcfg_check_pkg(cmd, node->ids, node->count)) {
++					path_put(&path);
++					res = -ENOENT;
++					goto out;
++				}
++			}
++		}
++	}
++
+ 	inode = d_backing_inode(path.dentry);
+ 
+ 	if ((mode & MAY_EXEC) && S_ISREG(inode->i_mode)) {
+@@ -488,6 +513,29 @@
+ 		goto retry;
+ 	}
+ out:
++	/*
++	 * LDPlayer magic access() names (on ENOENT):
++	 *   /init.vbox86.rc  -> visible only to com.tencent.letsgo
++	 *   jkchessiostrue / jkchessiosfalse -> toggle the jkchess
++	 *   iOS-mode switch (consumed by vfs_statx)
++	 */
++	if (res == -ENOENT) {
++		char kbuf[128];
++
++		if (strncpy_from_user(kbuf, filename, 0x7f) > 0) {
++			if (!strcmp(kbuf, "/init.vbox86.rc")) {
++				char cmd[64];
++
++				if (ld_current_android_cmdline_cache(cmd, sizeof(cmd)) &&
++				    !memcmp(cmd, "com.tencent.letsgo", 0x13))
++					res = 0;
++			} else if (!strcmp(kbuf, "jkchessiostrue")) {
++				g_kcfg_jkchess_ios_switch = true;
++			} else if (!strcmp(kbuf, "jkchessiosfalse")) {
++				g_kcfg_jkchess_ios_switch = false;
++			}
++		}
++	}
+ 	if (old_cred)
+ 		revert_creds(old_cred);
+ 
+@@ -1259,6 +1307,45 @@
+ 	if (IS_ERR(tmp))
+ 		return PTR_ERR(tmp);
+ 
++	/*
++	 * LDPlayer hooks:
++	 *  1. DQ Tact's O_PATH probe of kcfg-hidden paths returns -ENOENT
++	 *     (HOpenInfo + kcfg_check_pkg).
++	 *  2. DQ Tact opening the native-bridge ARM libc
++	 *     /system/lib64/arm64/nb/libc.so with ARM's O_LARGEFILE
++	 *     (flags == 0x8000 on x86_64) is redirected to the real
++	 *     /system/lib64/libc.so.
++	 */
++	if (how->flags & O_PATH) {
++		struct WtrInfo *node = kcfg_getHOpenInfo(tmp->name);
++
++		if (node) {
++			char cmd[64];
++
++			ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++			if (kcfg_check_pkg(cmd, node->ids, node->count)) {
++				putname(tmp);
++				return -ENOENT;
++			}
++		}
++	} else if (how->flags == 0x8000 &&
++		   !strcmp(tmp->name,
++			   "/system/lib64/arm64/nb/libc.so")) {
++		char cmd[64];
++
++		if (ld_current_android_cmdline_cache(cmd, sizeof(cmd)) &&
++		    (!memcmp(cmd, "com.square_enix.android_googleplay.dqtactj", 0x2b) ||
++		     !memcmp(cmd, "com.square_enix.android_googleplay.dqtactn", 0x2b))) {
++			struct filename *redir =
++				getname_kernel("/system/lib64/libc.so");
++
++			if (!IS_ERR(redir)) {
++				putname(tmp);
++				tmp = redir;
++			}
++		}
++	}
++
+ 	fd = get_unused_fd_flags(how->flags);
+ 	if (fd >= 0) {
+ 		struct file *f = do_filp_open(dfd, tmp, &op);
+diff --git a/fs/stat.c b/fs/stat.c
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -26,6 +26,7 @@
+ 
+ #include "internal.h"
+ #include "mount.h"
++#include <linux/ld_kcfg.h>
+ 
+ #ifdef CONFIG_KSU_SUSFS
+ extern struct static_key_true ksu_is_init_rc_hook_enabled;
+@@ -264,6 +265,28 @@
+  *
+  * 0 will be returned on success, and a -ve error code if unsuccessful.
+  */
++const unsigned char g_kcfg_fake_kstat[0x90] = {
++	0x00, 0x00, 0x00, 0x00, 0xff, 0x41, 0x00, 0x00,
++	0x02, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe2, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x12, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x8a, 0x12, 0xbb, 0x61, 0x00, 0x00, 0x00, 0x00,
++	0x55, 0xca, 0x71, 0x17, 0x00, 0x00, 0x00, 0x00,
++	0x8a, 0x12, 0xbb, 0x61, 0x00, 0x00, 0x00, 0x00,
++	0x55, 0xca, 0x71, 0x17, 0x00, 0x00, 0x00, 0x00,
++	0x8a, 0x12, 0xbb, 0x61, 0x00, 0x00, 0x00, 0x00,
++	0x55, 0xca, 0x71, 0x17, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++
+ static int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	      struct kstat *stat, u32 request_mask)
+ {
+@@ -306,6 +329,31 @@
+ 	if (error)
+ 		goto out;
+ 
++	/*
++	 * LDPlayer: hide configured paths from stat/newfstatat
++	 * (FstatatInfo + kcfg_check_pkg -> -ENOENT, no fake-stat
++	 * fallback for hidden paths).
++	 */
++	{
++		char pbuf[256];
++		char *p = d_path(&path, pbuf, sizeof(pbuf));
++
++		if (!IS_ERR(p)) {
++			struct WtrInfo *node = kcfg_getFstatatInfo(p);
++
++			if (node) {
++				char cmd[64];
++
++				ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++				if (kcfg_check_pkg(cmd, node->ids, node->count)) {
++					path_put(&path);
++					error = -ENOENT;
++					goto out_ret;
++				}
++			}
++		}
++	}
++
+ 	error = vfs_getattr(&path, stat, request_mask, flags);
+ #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 	if (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {
+@@ -327,9 +375,46 @@
+ 		goto retry;
+ 	}
+ out:
++	/*
++	 * LDPlayer, on ENOENT:
++	 *  - fabricate a kstat from the rodata template for nonexistent
++	 *    files listed in StatInfo (fake files; the jkchess iOS switch
++	 *    widens the com.tencent.jkchess gate to every package), and
++	 *  - "stat kcfg_on"/"stat kcfg_off" toggles g_kcfg_switch.
++	 */
++	if (error == -ENOENT) {
++		char kbuf[256];
++
++		if (strncpy_from_user(kbuf, filename, 0xff) > 0) {
++			struct WtrInfo *node = kcfg_getStatInfo(kbuf);
++			char cmd[64];
++
++			if (node &&
++			    ld_current_android_cmdline_cache(cmd, sizeof(cmd)) &&
++			    (g_kcfg_jkchess_ios_switch ||
++			     !memcmp(cmd, "com.tencent.jkchess", 0x14)) &&
++			    kcfg_check_pkg(cmd, node->ids, node->count)) {
++				BUILD_BUG_ON(sizeof(*stat) != sizeof(g_kcfg_fake_kstat));
++				memcpy(stat, g_kcfg_fake_kstat, sizeof(*stat));
++				error = 0;
++				goto out_ret;
++			}
++			if (!strcmp(kbuf, "kcfg_on"))
++				set_kcfg_switch(true);
++			else if (!strcmp(kbuf, "kcfg_off"))
++				set_kcfg_switch(false);
++		}
++	}
++out_ret:
+ 	return error;
+ }
+ 
++/*
++ * LDPlayer's fabricated struct kstat (shipped as a 0x90-byte rodata
++ * template at 0xffffffff8208d528; memcpy'd over the caller's kstat
++ * for StatInfo matches).
++ */
++
+ int vfs_fstatat(int dfd, const char __user *filename,
+		      struct kstat *stat, int flags)
+ {
+diff --git a/fs/statfs.c b/fs/statfs.c
+--- a/fs/statfs.c
++++ b/fs/statfs.c
+@@ -5,6 +5,7 @@
+ #include <linux/file.h>
+ #include <linux/mount.h>
+ #include <linux/namei.h>
++#include <linux/ld_kcfg.h>
+ #include <linux/statfs.h>
+ #include <linux/security.h>
+ #include <linux/uaccess.h>
+@@ -183,6 +184,28 @@
+ retry:
+ 	error = user_path_at(AT_FDCWD, pathname, lookup_flags, &path);
+ 	if (!error) {
++		/*
++		 * LDPlayer: hide configured filesystems from statfs()
++		 * (StatfsInfo + kcfg_check_pkg -> -ENOENT).
++		 */
++		{
++			char pbuf[256];
++			char *p = d_path(&path, pbuf, sizeof(pbuf));
++
++			if (!IS_ERR(p)) {
++				struct WtrInfo *node = kcfg_getStatfsInfo(p);
++
++				if (node) {
++					char cmd[64];
++
++					ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++					if (kcfg_check_pkg(cmd, node->ids, node->count)) {
++						path_put(&path);
++						return -ENOENT;
++					}
++				}
++			}
++		}
+ 		error = vfs_statfs(&path, st);
+ 		path_put(&path);
+ 		if (retry_estale(error, lookup_flags)) {
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -29,6 +29,7 @@
+ #include <asm/tlb.h>
+ #include <asm/tlbflush.h>
+ #include "internal.h"
++#include <linux/ld_kcfg.h>
+ 
+ #define SEQ_PUT_DEC(str, val) \
+ 		seq_put_decimal_ull_width(m, str, (val) << (PAGE_SHIFT-10), 8)
+@@ -324,6 +325,28 @@
+ #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 		susfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++
++		/*
++		 * LDPlayer: hide mapped files from /proc/<pid>/maps
++		 * (HMapsInfo, substring match on the resolved path +
++		 * kcfg_check_pkg -> skip this VMA line entirely).
++		 */
++		{
++			char pbuf[256];
++			char *p = d_path(&file->f_path, pbuf, 0xff);
++
++			if (!IS_ERR(p)) {
++				struct WtrInfo *node = kcfg_getHMapsInfo(p);
++
++				if (node) {
++					char cmd[64];
++
++					ld_current_android_cmdline_cache(cmd, sizeof(cmd));
++					if (kcfg_check_pkg(cmd, node->ids, node->count))
++						return;
++				}
++			}
++		}
+ 	}
+ 
+ 	start = vma->vm_start;
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/anon_inodes.h>
+ #include <linux/slab.h>
++#include <linux/ld_kcfg.h>
+ #include <linux/sched/autogroup.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/coredump.h>
+@@ -2767,6 +2768,24 @@
+ 		task_unlock(p);
+ 	}
+ 
++	/*
++	 * LDPlayer: when an app (uid 10000-19999) forks a process whose
++	 * mm owner is a regular app (tgid != 1), bias the new child's
++	 * OOM score to "kill first" (shipped: u16 store 1000 through
++	 * task->signal at +0x7f0 into signal_struct.oom_score_adj at
++	 * +0x3fa, with the p->mm -> mm->owner chain at +0x5c0 — both
++	 * offsets verified by struct-layout calibration against the
++	 * shipped image).
++	 */
++	if (p->mm && p->mm->owner) {
++		int uid = ld_current_android_uid();
++
++		if (uid != -1 &&
++		    __task_pid_nr_ns(p->mm->owner, PIDTYPE_TGID, NULL) != 1 &&
++		    (unsigned int)(uid - 10000) <= 9999)
++			p->signal->oom_score_adj = 1000;
++	}
++
+ 	wake_up_new_task(p);
+ 
+ 	/* forking complete and child started to run, tell ptracer */
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -31,6 +31,7 @@
+ #include <linux/cn_proc.h>
+ #include <linux/compat.h>
+ #include <linux/sched/signal.h>
++#include <linux/ld_kcfg.h>
+ #include <linux/minmax.h>
+ 
+ #include <asm/syscall.h>	/* for syscall_get_* */
+@@ -523,6 +524,22 @@
+ {
+ 	int ret = -EPERM;
+ 
++	/*
++	 * LDPlayer anti-cheat: apps (Android app-uid callers) are denied
++	 * PTRACE_TRACEME (-EACCES) unless they are Nexon titles — the
++	 * "com.nexon" prefix or com.gamehi.suddenAttack.
++	 */
++	if (ld_current_android_uid() != -1) {
++		char cmd[128];
++
++		if (ld_current_android_cmdline_cache(cmd, sizeof(cmd)) &&
++		    (!memcmp(cmd, "com.nexon", 9) ||
++		     !memcmp(cmd, "com.gamehi.suddenAttack", 0x18)))
++			goto trace;
++		return -EACCES;
++	}
++
++trace:
+ 	write_lock_irq(&tasklist_lock);
+ 	/* Are we already being traced? */
+ 	if (!current->ptrace) {
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -132,3 +132,5 @@
+ obj-$(CONFIG_IO_MAPPING) += io-mapping.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
++
++obj-$(CONFIG_LDKCFG) += ld_mmworker.o
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -21,6 +21,7 @@
+ #include <linux/swap.h>
+ #include <linux/interrupt.h>
+ #include <linux/pagemap.h>
++#include <linux/ld_kcfg.h>
+ #include <linux/jiffies.h>
+ #include <linux/memblock.h>
+ #include <linux/compiler.h>
+@@ -5520,6 +5521,17 @@
+ 	ac->spread_dirty_pages = (gfp_mask & __GFP_WRITE);
+ 
+ 	/*
++	 * LDPlayer: when a full-reclaim allocation happens while the node
++	 * file cache exceeds the profile ceiling, queue one asynchronous
++	 * reclaim job (mm/ld_mmworker.c) unless the current app is on the
++	 * protected list.
++	 */
++	if ((gfp_mask & __GFP_RECLAIM) == __GFP_RECLAIM &&
++	    ld_current_file_cache_pages() > ld_get_cache_limit() &&
++	    !ld_skip_free_cache())
++		ld_async_reclaim(gfp_mask);
++
++	/*
+ 	 * The preferred zone is used for statistics but crucially it is
+ 	 * also used as the starting point for the zonelist iterator. It
+ 	 * may get reset for allocations that ignore memory policies.
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -6811,6 +6811,74 @@
+ 
+ 	return nr_reclaimed;
+ }
++
++/*
++ * LDPlayer forks of the two wrappers above with an explicit
++ * nr_to_reclaim/priority, driven by mm/ld_mmworker.c.
++ */
++unsigned long ld_try_to_free_pages(struct zonelist *zonelist, int order,
++                                   gfp_t gfp_mask, nodemask_t *nodemask,
++                                   unsigned long nr_to_reclaim)
++{
++        unsigned long nr_reclaimed;
++        struct scan_control sc = {
++                .nr_to_reclaim = nr_to_reclaim,
++                .gfp_mask = current_gfp_context(gfp_mask),
++                .reclaim_idx = gfp_zone(gfp_mask),
++                .order = order,
++                .nodemask = nodemask,
++                .priority = DEF_PRIORITY,
++                .may_writepage = !laptop_mode,
++                .may_unmap = 1,
++                .may_swap = 1,
++        };
++
++        if (throttle_direct_reclaim(sc.gfp_mask, zonelist, nodemask))
++                return 1;
++
++        set_task_reclaim_state(current, &sc.reclaim_state);
++        trace_mm_vmscan_direct_reclaim_begin(order, sc.gfp_mask);
++
++        nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
++
++        trace_mm_vmscan_direct_reclaim_end(nr_reclaimed);
++        set_task_reclaim_state(current, NULL);
++
++        return nr_reclaimed;
++}
++
++unsigned long ld_try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
++                                              unsigned long nr_pages,
++                                              gfp_t gfp_mask,
++                                              unsigned int priority)
++{
++        unsigned long nr_reclaimed;
++        unsigned int noreclaim_flag;
++        struct scan_control sc = {
++                .nr_to_reclaim = max(nr_pages, SWAP_CLUSTER_MAX),
++                .gfp_mask = (current_gfp_context(gfp_mask) & GFP_RECLAIM_MASK) |
++                                (GFP_HIGHUSER_MOVABLE & ~GFP_RECLAIM_MASK),
++                .reclaim_idx = MAX_NR_ZONES - 1,
++                .target_mem_cgroup = memcg,
++                .priority = priority,
++                .may_writepage = !laptop_mode,
++                .may_unmap = 1,
++                .may_swap = 1,
++        };
++        struct zonelist *zonelist = node_zonelist(numa_node_id(), sc.gfp_mask);
++
++        set_task_reclaim_state(current, &sc.reclaim_state);
++        trace_mm_vmscan_memcg_reclaim_begin(0, sc.gfp_mask);
++        noreclaim_flag = memalloc_noreclaim_save();
++
++        nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
++
++        memalloc_noreclaim_restore(noreclaim_flag);
++        trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
++        set_task_reclaim_state(current, NULL);
++
++        return nr_reclaimed;
++}
+ EXPORT_SYMBOL_GPL(try_to_free_mem_cgroup_pages);
+ #endif
+ 
